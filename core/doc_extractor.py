@@ -65,7 +65,7 @@ def _probe_file_sample(file_path: str) -> Dict[str, Any]:
             if page_count > 0:
                 rect = doc[0].rect
                 aspect_ratio = round(float(rect.height) / max(1.0, float(rect.width)), 3)
-                parts = [doc[i].get_text("text") or "" for i in range(min(2, page_count))]
+                parts = [str(doc[i].get_text("text") or "") for i in range(min(2, page_count))]
                 sample_text = "\n".join(parts).strip()
     elif ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
         with Image.open(file_path) as im:

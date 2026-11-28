@@ -3,13 +3,10 @@ import re
 import json
 import uuid
 import numpy as np
-import pymupdf
-import docx
 
-from ocr_compat import _OCR_INSTANCE, run_ocr_normalized, get_ocr_engine
+from ocr_compat import run_ocr_normalized
 ocr_engine = run_ocr_normalized
 from corporate_kyc_engines import classify_financial_document
-from recocile_spans import reconcile_spans
 
 from core.bank_metadata import (
     UNIVERSAL_IFSC_BANK_MAP,
@@ -124,258 +121,6 @@ class RiskScoreCalibrator:
 
 SCORER = RiskScoreCalibrator()
 
-
-def extract_raw_text_from_file(file_path: str) -> str:
-    ext = os.path.splitext(file_path)[1].lower()
-    if ext == ".pdf":
-        page_texts = []
-        with pymupdf.open(file_path) as doc:
-            for p_idx, page in enumerate(doc):
-                t = page.get_text("text").strip()
-                if len(t) > 15:
-                    page_texts.append(t)
-                else:
-                    pix = page.get_pixmap(dpi=200)
-                    tmp_img = f"{file_path}_p{p_idx + 1}_id_tmp.png"
-                    pix.save(tmp_img)
-                    try:
-                        res = run_ocr_normalized(tmp_img)
-                        ocr_txt = "\n".join(r[1] for r in res) if res else ""
-                        page_texts.append(ocr_txt)
-                    finally:
-                        if os.path.exists(tmp_img):
-                            os.remove(tmp_img)
-        return "\n".join(page_texts)
-    elif ext == ".docx":
-        d = docx.Document(file_path)
-        p_txt = "\n".join(p.text for p in d.paragraphs)
-        t_txt = "\n".join(c.text for t in d.tables for r in t.rows for c in r.cells)
-        return f"{p_txt}\n{t_txt}"
-    elif ext in (".png", ".jpg", ".jpeg"):
-        res = run_ocr_normalized(file_path)
-        return "\n".join(r[1] for r in res) if res else ""
-    return ""
-
-
-def _extract_holder_strictly_from_header(file_path: str, pre_table_text: str) -> str | None:
-    bad_words = [
-        "statement of", "account statement", "detailed statement", "salary slip",
-        "icici bank", "hdfc bank", "yes bank", "kotak mahindra", "state bank",
-        "axis bank", "indusind bank", "standard chartered", "jammu", "rajasthan",
-        "branch", "ifsc", "currency", "nominee", "period", "search", "customer id",
-        "cust id", "scheme", "ckyc", "micr", "sanction", "drawing power", "interest rate",
-        "opening balance", "closing balance", "page", "date of", "generated",
-        "address", "city", "state", "phone", "email", "od limit", "account no",
-        "a/c open", "account status", "regular", "product code", "joint holder", "nomination",
-        "road", "street", "marg", "lane", "gali", "nagar", "mumbai", "meerut", "delhi", "plaza", "society"
-    ]
-
-    def _valid(c: str) -> bool:
-        c = re.sub(r"\s+", " ", c).strip(" :-|.,")
-        if len(c) < 3 or len(c) > 55:
-            return False
-        c_low = c.lower()
-        if any(b in c_low for b in bad_words):
-            return False
-        if re.match(r"^[\d\W]+$", c) or re.match(r"^\d{1,2}[\-/][A-Za-z0-9]{2,9}[\-/]\d{2,4}$", c):
-            return False
-        # Must contain at least 3 alphabetic characters
-        if sum(1 for ch in c if ch.isalpha()) < 3:
-            return False
-        return True
-
-    # Stage 1: 2D Coordinate right-of-label lookup on Page 1
-    if file_path and file_path.lower().endswith(".pdf") and os.path.exists(file_path):
-        try:
-            with pymupdf.open(file_path) as doc:
-                if len(doc) > 0:
-                    page = doc[0]
-                    spans = []
-                    for b in page.get_text("dict").get("blocks", []):
-                        for l in b.get("lines", []):
-                            line_txt = " ".join(s.get("text", "").strip() for s in l.get("spans", []) if s.get("text", "").strip())
-                            if line_txt:
-                                bbox = l["bbox"]
-                                spans.append({"text": line_txt, "x0": bbox[0], "y0": bbox[1], "x1": bbox[2], "y1": bbox[3]})
-
-                    label_re = re.compile(
-                        r"^(?:account\s*holder(?:\s*name)?|account\s*name|customer\s*name|applicant\s*name|employee\s*name|legal\s*name|name\s*of\s*enterprise|name\s*of\s*customer|name)\s*[:\-]?$",
-                        re.IGNORECASE
-                    )
-                    for s in spans:
-                        if s["y0"] > 380:
-                            continue
-                        if label_re.match(s["text"].strip()):
-                            right_matches = [
-                                other for other in spans
-                                if other["x0"] > s["x1"] - 6.0 and abs(other["y0"] - s["y0"]) <= 12.0
-                                and _valid(other["text"].lstrip(":- "))
-                            ]
-                            if right_matches:
-                                right_matches.sort(key=lambda item: item["x0"])
-                                return right_matches[0]["text"].lstrip(":- ").strip()
-        except Exception:
-            pass
-
-    lines = [ln.strip() for ln in pre_table_text.splitlines() if ln.strip()]
-
-    # Stage 2: Stacked Columnar Label Block ('Name:\nAddress:\nA/C No:\nJt. Holder:\n<VALUE>')
-    for i, ln in enumerate(lines):
-        if re.match(r"^(?:account\s*name|customer\s*name|holder\s*name|name)\s*[:\-]?$", ln, re.IGNORECASE):
-            j = i + 1
-            while j < min(len(lines), i + 8) and (
-                lines[j].endswith(":")
-                or re.match(r"^(?:address|a/c|account|jt\.?\s*holder|joint\s*holder|cust(?:omer)?\s*id|ifsc|micr|branch)\b", lines[j], re.IGNORECASE)
-            ):
-                j += 1
-            if j < len(lines) and _valid(lines[j]):
-                return lines[j].lstrip(":- ").strip()
-
-    # Stage 3: Inline Key-Value or Business/Person Name Anchor
-    pats = [
-        r"(?:^|\n)([A-Za-z0-9\.\&\/\ \t]{3,50}?)\s*\(\s*(?:Account\s*Name|Company\s*Name)\s*\)",
-        r"(?<!nominee\s)(?<!nominee)(?<!branch\s)(?:account\s*holder(?:\s*name)?|account\s*name|customer\s*name|applicant\s*name|employee\s*name|legal\s*name|name)\s*[:\-]\s*([A-Za-z][A-Za-z0-9\ \t\.\&/\-]{2,50}?)(?=\s*\||$|\n|pan|period|statement|branch|address|joint|jt\.|cust)",
-        r"(?:^|\n)((?:M/S\.?\s+)?[A-Z][A-Z0-9\ \t\.\&]{2,48}?)\n\s*(?:joint\s*holder|jt\.?\s*holder|address|plot\s+no|flat\s+no|h\.?\s*no|house\s+no|kh\s+no|shop\s+no|ward|sector|phase|floor|near|opp|behind|village|dist|new\s+\d+|\d+[\-/A-Z0-9]+\s+[A-Z])",
-        r"(?:^|\n)([A-Z][A-Z0-9\.\&/\ \t]{2,45}\s+(?:ENTERPRISES|TRADERS|ASSOCIATES|INDUSTRIES|PRIVATE\s+LIMITED|PVT\.?\s*LTD\.?|LIMITED|LLP|SOLUTIONS|INFRA|COLLECTION|AGENCY|CORP|CORPORATION|TECH|TECHNOLOGY|ENGINEERING|SERVICES|EXPORTS|IMPORTS))\b",
-    ]
-    for pat in pats:
-        for m in re.finditer(pat, pre_table_text, re.IGNORECASE):
-            cand = m.group(1).strip()
-            if _valid(cand):
-                return cand
-
-    # Stage 4: Top-of-page Unlabeled Customer Name (Axis Bank & IndusInd Bank often place the Customer Name on Line 1 or 2 of Page 1!)
-    for ln in lines[:6]:
-        cleaned_ln = re.sub(r"^(?:Mr\.?|Mrs\.?|Ms\.?|M/s\.?)\s+", "", ln, flags=re.IGNORECASE).strip()
-        if (
-            _valid(cleaned_ln)
-            and cleaned_ln.upper() == cleaned_ln
-            and ":" not in cleaned_ln
-            and not any(k in cleaned_ln.lower() for k in ["bank", "statement", "account", "branch", "address", "india", "page", "limit", "inr", "date", "from", "to"])
-        ):
-            return cleaned_ln
-    return None
-
-def _extract_page1_text(file_path: str) -> str:
-    """Safely extracts raw text from Page 1 of a PDF or DOCX for entity & header identification."""
-    if not file_path or not os.path.exists(file_path):
-        return ""
-    ext = os.path.splitext(file_path)[1].lower()
-    try:
-        if ext == ".pdf":
-            with pymupdf.open(file_path) as doc:
-                if len(doc) > 0:
-                    return doc[0].get_text("text") or ""
-        elif ext == ".docx":
-            import docx
-            d = docx.Document(file_path)
-            parts = [p.text for p in d.paragraphs if p.text.strip()]
-            for tbl in d.tables:
-                for row in tbl.rows:
-                    parts.append(" | ".join(c.text.strip() for c in row.cells if c.text.strip()))
-            return "\n".join(parts)
-    except Exception:
-        return ""
-    return ""
-
-
-def _is_address_or_noise_line(text: str) -> bool:
-    """Returns True if a line is an address, branch label, city, or boilerplate noise rather than an entity name."""
-    if not text:
-        return True
-    low = text.lower().strip(" :-|.,")
-    exact_noise = {
-        "address", "name", "account", "branch", "details", "summary", "holder",
-        "joint holder", "nominee", "phone", "mobile", "email", "status", "type",
-        "currency", "inr", "date", "period", "to", "from", "page", "customer id",
-        "cust id", "account no", "a/c no", "ifsc", "micr", "regular", "registered",
-        "india", "b", "bob", "world", "internet", "hlle",
-    }
-    if low in exact_noise:
-        return True
-    noise_tokens = (
-        "address", "road", "street", "marg", "lane", "gali", "nagar", "colony", "sector",
-        "phase", "floor", "plot", "flat", "shop", "house", "building", "complex", "tower",
-        "chowk", "plaza", "khasra", "village", "vpo", "teh", "dist", "mumbai", "delhi",
-        "meerut", "varanasi", "gurgaon", "haryana", "uttar pradesh", "maharashtra",
-        "branch", "ifsc", "micr", "statement", "account no", "currency", "cust id",
-        "phone", "email", "nominee", "period", "understand your world", "sheel palace",
-    )
-    if any(tok in low for tok in noise_tokens):
-        return True
-    if re.search(r"\b\d{6}\b", low):
-        return True
-    return False
-
-
-def _format_entity_name_clean(raw_name: str) -> str:
-    """Preserves 2-3 letter business initials (SM, K2, LLP, PVT, LTD, M/S) and joins split initials like 'S M' -> 'SM'."""
-    if not raw_name:
-        return "Unknown Holder"
-    cleaned = re.sub(r"[ \t]+", " ", str(raw_name)).strip(" :-|.,")
-    cleaned = re.sub(
-        r"^([A-Za-z])\s+([A-Za-z])(?=\s+(?:ENTERPRISES|TRADERS|SERVICES|INDUSTRIES|CORPORATION|ASSOCIATES|COMPANY|AGENCIES|SONS)\b)",
-        r"\1\2",
-        cleaned,
-        flags=re.IGNORECASE,
-    )
-    keep_upper = {
-        "SM", "K2", "LLP", "PVT", "PVT.", "LTD", "LTD.", "HUF", "PROP",
-        "M/S", "M/S.", "SRK", "JSH", "VS", "MS", "RK", "JK", "DR", "AR", "PK"
-    }
-    words = []
-    for w in cleaned.split():
-        w_up = w.upper()
-        if w_up in keep_upper or (len(w) == 2 and w.isalpha() and w.isupper()):
-            words.append(w_up)
-        else:
-            words.append(w.title())
-    return " ".join(words)
-
-
-def _slice_page1_pre_table(page1_text: str) -> str:
-    """
-    Strictly slices Page 1 text BEFORE the transaction table header or first transaction row,
-    even when PyMuPDF places each column header ('TRAN DATE', 'VALUE DATE', 'NARRATION') on its own line.
-    """
-    lines = [ln.strip() for ln in (page1_text or "").splitlines() if ln.strip()]
-    pre_lines = []
-    single_line_hdr_markers = {
-        "tran date", "transaction date", "txn date", "value date", "value dt",
-        "narration", "particulars", "withdrawal(dr)", "deposit(cr)", "balance(inr)",
-        "chq.no.", "chq./ref.no.", "cheque no", "running balance", "closing balance", "sr no",
-        "tran id", "transaction remarks", "transaction posted date", "withdra", "si no",
-    }
-    date_row_re = re.compile(
-        r"^(?:[0-3]?\d[-/\.][01]?\d[-/\.]\d{2,4}|[0-3]?\d[\s\-/]+[A-Za-z]{3,9}[\s\-/]+\d{2,4})\b"
-    )
-
-    for idx, ln in enumerate(lines):
-        low_ln = ln.lower().strip(" |:-")
-        if low_ln in single_line_hdr_markers or low_ln.startswith(("cheque no/", "withdra", "tran id", "si no", "sl no")):
-            break
-        win_low = " ".join(lines[idx : min(len(lines), idx + 8)]).lower()
-        if ("value" in win_low and "date" in win_low and "balance" in win_low and ("withdra" in win_low or "deposit" in win_low)):
-            break
-        if ("date" in low_ln or "transactio" in low_ln) and any(
-            k in low_ln for k in ("narration", "particular", "description", "remark", "withdrawal", "withdrawl", "deposit", "debit", "credit", "balance")
-        ) and not any(p in low_ln for p in ("statement period", "from date", "open date", "statement date", "as on")):
-            break
-        win_low = " ".join(lines[idx : min(len(lines), idx + 5)]).lower()
-        if ("tran date" in win_low or "value date" in win_low) and ("narration" in win_low or "particulars" in win_low) and "balance" in win_low:
-            break
-        if date_row_re.match(ln) and not any(
-            hk in low_ln for hk in ("period", "from", "as on", "open date", "expiry", "birth")
-        ):
-            win_tx = " ".join(lines[idx : min(len(lines), idx + 5)])
-            if re.search(r"\d+\.\d{2}", win_tx) or any(k in win_tx.upper() for k in ("MBK/", "UPI", "NEFT", "RTGS", "IMPS", "CHQ")):
-                break
-
-        pre_lines.append(ln)
-
-    return "\n".join(pre_lines)
-
-
 def identify_document_and_entity(file_path: str, raw_report: dict = None) -> dict:
     fin_r = (raw_report or {}).get("financial_reconciliation") or {}
     fin_r_type = fin_r.get("document_type")
@@ -440,24 +185,6 @@ def identify_document_and_entity(file_path: str, raw_report: dict = None) -> dic
         )
         if m_ac and sum(1 for ch in m_ac.group(1) if ch.isdigit() or ch in "X*") >= 3:
             account_number = m_ac.group(1).strip()
-
-        m_actype = re.search(
-            r"(?:Account\s*Type|A/C\s*Type)\s*[:\|\-]+\s*([A-Za-z0-9\s\-\/]{2,25})",
-            pre_table_header,
-            re.IGNORECASE,
-        )
-        if m_actype:
-            raw_act = m_actype.group(1).splitlines()[0].split("|")[0].strip(" :-|.,").upper()
-            act_map = {
-                "CA": "CA (Current Account)",
-                "SB": "SB (Savings Account)",
-                "SA": "SA (Savings Account)",
-                "OD": "OD (Overdraft Account)",
-                "CC": "CC (Cash Credit Account)",
-            }
-            identity_info_acct_type = act_map.get(raw_act, raw_act)
-        else:
-            identity_info_acct_type = None
     
         if not holder:
             for ln in pre_table_header.splitlines():
@@ -525,7 +252,6 @@ def extract_bbox_from_text(text: str):
         except Exception:
             pass
     return None
-
 
 def build_structured_findings(doc_id, doc_label, doc_code, raw_report, family_d_report=None):
     structured = []
@@ -601,8 +327,6 @@ def build_structured_findings(doc_id, doc_label, doc_code, raw_report, family_d_
             and (fin_rec.get("audit_coverage") or {}).get("running_balance_verified") == "PASSED"
             and not raw_report.get("forensic_flags")
         ):
-            # Running balance across rows is 100% consistent and PDF has 0 forensic flags:
-            # classify summary discrepancy as an extraction completeness review item, NOT high-risk fraud!
             code = "EXTRACTION_INCOMPLETE"
             raw_s = 0.38
         else:

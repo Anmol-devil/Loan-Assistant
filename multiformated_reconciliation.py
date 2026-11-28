@@ -1,18 +1,13 @@
 import os
 import sys
 import re
-import io
 import json
 import datetime
-import base64
-import cv2
-from collections import Counter
 
 import pymupdf
 import numpy as np
-from PIL import Image, ImageChops, ExifTags
 import docx
-from ocr_compat import _OCR_INSTANCE, run_ocr_normalized
+from ocr_compat import run_ocr_normalized
 from corporate_kyc_engines import (
     classify_financial_document,
     verify_gst_certificate,
@@ -22,9 +17,7 @@ from corporate_kyc_engines import (
     verify_tax_audit_report,
 )
 from recocile_spans import reconcile_spans
-from universal_doc_extractor import extract_universal_document
     
-from ocr_compat import run_ocr_normalized
 ocr_engine = run_ocr_normalized
 
 from forensics.pdf_forensics import (
@@ -54,6 +47,28 @@ from kyc.pan_aadhaar_verifier import (
     _verify_aadhaar_document,
 )
 
+from core.money_utils import (
+    DATE_RE,
+    MALFORMED_MULTI_DOT_RE,
+    MALFORMED_THREE_DEC_RE,
+    AMOUNT_CR_DR_RE,
+    NUMERIC_FRAGMENT_RE,
+    CR_DR_SUFFIX_RE,
+    DECIMAL_AMOUNT_TOKEN_RE,
+    INLINE_DECIMAL_FINDER_RE,
+    PURE_CURRENCY_RE,
+    MONTH_MAP,
+    normalize_font,
+    normalize_ocr_amount_str,
+    parse_amount_with_sign,
+    parse_amount,
+    center_x,
+    center_y,
+    group_into_rows,
+    _parse_indian_date_safe,
+    extract_declared_statement_period,
+)
+
 # 1. UNIVERSAL REGEXES & OCR-RESILIENT CURRENCY / DATE PARSERS
 DATE_RE = re.compile(
     r"^(?:(0?[1-9]|[12]\d|3[01])[-/\s\.]+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec|[A-Za-z]{3,9})[-/\s\.]*\d{2,4}"
@@ -62,13 +77,6 @@ DATE_RE = re.compile(
     re.IGNORECASE,
 )
 
-MALFORMED_MULTI_DOT_RE = re.compile(r"^[₹$\s]*([+-]?\d{1,3}(?:\.\d{2,3})+\.\d{1,2})$")
-MALFORMED_THREE_DEC_RE = re.compile(r"^[₹$\s]*([+-]?\d{1,3})\.(\d{3})$")
-
-AMOUNT_CR_DR_RE = re.compile(
-    r"^([+-]?(?:(?:\d{1,3}(?:,\d{2,3})+|\d+)(?:\.\d{1,2})?|\.\d{2}))\s*(?:\((Cr|Dr)\)|(Cr|Dr)\b)?([+-])?$",
-    re.IGNORECASE,
-)
 
 NUMERIC_FRAGMENT_RE = re.compile(r"^[₹$,.:\d\s+-]+$")
 CR_DR_SUFFIX_RE = re.compile(r"^(?:\((?:Cr|Dr)\)|(?:Cr|Dr))$", re.IGNORECASE)
@@ -98,200 +106,6 @@ MONTH_MAP = {
     "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
     "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
 }
-
-
-def normalize_font(font_name):
-    if not font_name:
-        return "Unknown"
-    if font_name.startswith("Type3"):
-        return "Type3"
-    if "+" in font_name:
-        return font_name.split("+", 1)[1]
-    return font_name
-
-
-def normalize_ocr_amount_str(s: str) -> str:
-    if not s:
-        return s
-    out = s.strip()
-    if DATE_RE.match(out) or re.match(r"^\d{2}:\d{2}:\d{2}$", out):
-        return out
-    out = re.sub(r"^([+-]?\d{1,2}):(\d{3,}\.\d{2})$", r"\1\2", out)
-    out = re.sub(r"^([+-]?[\d,]+):(\d{2})(\s*(?:\([CD]r\)|\b[CD]r\b))?$", r"\1.\2\3", out, flags=re.IGNORECASE)
-    out = re.sub(r"^([+-]?[\d,]{3,})-(\d{2})(\s*(?:\([CD]r\)|\b[CD]r\b))?$", r"\1.\2\3", out, flags=re.IGNORECASE)
-    if "." not in out:
-        out = re.sub(r"^([+-]?\d+),(\d{2})(\s*(?:\([CD]r\)|\b[CD]r\b))?$", r"\1.\2\3", out, flags=re.IGNORECASE)
-    if "." not in out:
-        out = re.sub(
-            r"^([+-]?(?:\d{1,3}(?:,\d{2,3})+|\d{3,8}))\s+(\d{2})(\s*(?:\([CD]r\)|\b[CD]r\b))?$",
-            r"\1.\2\3",
-            out,
-            flags=re.IGNORECASE,
-        )
-    return out
-
-
-def parse_amount_with_sign(text):
-    if not text:
-        return None, None
-    s = normalize_ocr_amount_str(str(text).strip())
-
-    prefix_ind = None
-    m_pref = re.match(r"^(?:\((Cr|Dr)\)|\b(Cr|Dr)\b)\s*(.+)$", s, re.IGNORECASE)
-    if m_pref:
-        prefix_ind = (m_pref.group(1) or m_pref.group(2)).upper()
-        s = normalize_ocr_amount_str(m_pref.group(3).strip())
-
-    s_no_crdr = re.sub(r"\((?:Cr|Dr)\)|(?<=[\d\s])(?:Cr|Dr)\b", "", s, flags=re.IGNORECASE).strip()
-    s_no_curr = re.sub(r"(?:INR|Rs\.?|₹|\$)", "", s_no_crdr, flags=re.IGNORECASE).strip()
-    s_no_curr = normalize_ocr_amount_str(s_no_curr)
-    if re.search(r"[A-Za-z:@/]", s_no_curr):
-        return None, None
-
-    if DATE_RE.match(s):
-        return None, None
-    if re.match(r"^\d{2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?$", s, re.IGNORECASE):
-        return None, None
-
-    m_mdot = MALFORMED_MULTI_DOT_RE.match(s_no_crdr)
-    if m_mdot:
-        raw_mal = m_mdot.group(1)
-        parts = raw_mal.split(".")
-        fixed_str = "".join(parts[:-1]) + "." + parts[-1]
-        try:
-            return round(float(fixed_str), 2), "MALFORMED_DOT"
-        except ValueError:
-            pass
-
-    m_3dec = MALFORMED_THREE_DEC_RE.match(s_no_crdr)
-    if m_3dec:
-        fixed_str = f"{m_3dec.group(1)}{m_3dec.group(2)}"
-        try:
-            return round(float(fixed_str), 2), "MALFORMED_DOT"
-        except ValueError:
-            pass
-
-    raw_digits = re.sub(r"[^\d]", "", s_no_curr)
-    if len(raw_digits) >= 9 and "," not in s_no_curr and "." not in s_no_curr:
-        return None, None
-    int_part_digits = re.sub(r"[^\d]", "", s_no_curr.split(".")[0])
-    if len(int_part_digits) >= 10 and "," not in s_no_curr.split(".")[0]:
-        return None, None
-
-    cleaned_for_re = normalize_ocr_amount_str(re.sub(r"(?:INR|Rs\.?|₹|\$)", "", s, flags=re.IGNORECASE).strip())
-    m = AMOUNT_CR_DR_RE.match(cleaned_for_re)
-    if not m:
-        return None, None
-
-    num_str = m.group(1).replace(",", "")
-    if num_str.startswith("."):
-        num_str = "0" + num_str
-    elif num_str.startswith("-."):
-        num_str = "-0." + num_str[2:]
-    elif num_str.startswith("+."):
-        num_str = "0." + num_str[2:]
-
-    trailing_sign = m.group(4)
-    if trailing_sign == "-" and not num_str.startswith("-"):
-        num_str = "-" + num_str
-
-    indicator = (m.group(2) or m.group(3) or prefix_ind or "").upper() or None
-    if num_str.startswith("-") and indicator is None:
-        indicator = "DR"
-
-    try:
-        return round(float(num_str), 2), indicator
-    except ValueError:
-        return None, None
-
-
-def parse_amount(text):
-    val, _ = parse_amount_with_sign(text)
-    return val
-
-
-def center_x(bbox):
-    return (bbox[0] + bbox[2]) / 2.0
-
-
-def center_y(bbox):
-    return (bbox[1] + bbox[3]) / 2.0
-
-
-def group_into_rows(spans, y_tolerance=6.0):
-    sorted_spans = sorted(spans, key=lambda s: s["cy"])
-    rows = []
-    for span in sorted_spans:
-        placed = False
-        for row in rows:
-            avg_cy = sum(s["cy"] for s in row) / len(row)
-            if abs(span["cy"] - avg_cy) <= y_tolerance:
-                row.append(span)
-                placed = True
-                break
-        if not placed:
-            rows.append([span])
-
-    for row in rows:
-        row.sort(key=lambda s: s["cx"])
-    return rows
-
-# 2. SUMMARY CARD & FULL-TEXT SUMMARY EXTRACTORS
-def _parse_indian_date_safe(date_str: str) -> datetime.date | None:
-    if not date_str:
-        return None
-    s = str(date_str).strip()
-    m_num = re.match(r"^(0?[1-9]|[12]\d|3[01])[-/\.](0?[1-9]|1[0-2])[-/\.](\d{2,4})\b", s)
-    if m_num:
-        d, m, y = int(m_num.group(1)), int(m_num.group(2)), int(m_num.group(3))
-        if y < 100:
-            y += 2000
-        elif 200 <= y <= 209:
-            y = 2024
-        try:
-            return datetime.date(y, m, d)
-        except ValueError:
-            return None
-
-    m_alpha = re.match(r"^(0?[1-9]|[12]\d|3[01])[-/\s\.]*([A-Za-z]{3,9})[-/\s\.,]*(\d{2,4})\b", s)
-    if m_alpha:
-        d = int(m_alpha.group(1))
-        mon_s = m_alpha.group(2).lower()
-        y = int(m_alpha.group(3))
-        if y < 100:
-            y += 2000
-        elif 200 <= y <= 209:
-            y = 2024
-        m = MONTH_MAP.get(mon_s) or MONTH_MAP.get(mon_s[:3])
-        if m:
-            try:
-                return datetime.date(y, m, d)
-            except ValueError:
-                return None
-    return None
-
-def extract_declared_statement_period(full_text: str):
-    if not full_text:
-        return None, None, None, None
-    header_slice = full_text[:3500]
-    date_pat = r"((?:0?[1-9]|[12]\d|3[01])(?:[-/\s\.]+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec|[A-Za-z]{3,9})[-/\s\.,]*\d{2,4}|[-/\.](?:0?[1-9]|1[0-2])[-/\.]\d{2,4}))"
-
-    period_patterns = [
-        rf"From\s*Date\s*[,:\-]?\s*{date_pat}\s*To\s*Date\s*[,:\-]?\s*{date_pat}",
-        rf"Period\s*[,:\-]?\s*{date_pat}\s*(?:to|\-|\–)\s*{date_pat}",
-        rf"From\s*[,:\-]?\s*{date_pat}[\s\S]{{1,220}}?\b(?:To|Το)\s*[,:\-]?\s*{date_pat}",
-        rf"period\s+of[\s\S]{{0,120}}?{date_pat}\s+to\s+{date_pat}",
-        rf"\b{date_pat}\s+(?:to|TO|To|\–)\s+{date_pat}\b",
-        rf"Statement\s*Date[\s,:\|\-]*{date_pat}[\s\|\n]+(?:to|\-|\–)[\s\|\n]*{date_pat}",
-    ]
-    for pat in period_patterns:
-        for m in re.finditer(pat, header_slice, re.IGNORECASE):
-            raw_start, raw_end = m.group(1).strip(), m.group(2).strip()
-            d_start = _parse_indian_date_safe(raw_start)
-            d_end = _parse_indian_date_safe(raw_end)
-            if d_start and d_end and d_end >= d_start:
-                return raw_start, raw_end, d_start, d_end
-    return None, None, None, None
 
 def extract_summary_cards(page_spans, table_header_min_y):
     summary = {
@@ -1057,7 +871,6 @@ def collect_and_merge_spans(doc):
                         "cy": round(center_y(bbox), 2),
                     }
                     raw_spans.extend(split_multi_token_numeric_span(base_span))
-        # Preserve original extracted spans
         raw_pages.append([dict(s) for s in raw_spans])
         raw_spans.sort(key=lambda s: (s["cy"], s["cx"]))
         skip_r = set()
@@ -1114,9 +927,7 @@ def collect_and_merge_spans(doc):
                             sp["text"] = t1.rstrip(".") + "." + t2.lstrip(".")
                             skip_r.add(j_r)
                             break
-
             clean_raw.append(sp)
-
         raw_spans = clean_raw
 
         # Continue with existing row grouping
@@ -1195,8 +1006,6 @@ def collect_and_merge_spans(doc):
         merged_pages.append(page_merged)
     return raw_pages, merged_pages
 
-
-
 def compute_empirical_schema_confidence_from_fallback(hybrid_check, legacy_check):
     sc = dict((hybrid_check or {}).get("schema_confidence") or {})
     cov = (legacy_check or {}).get("audit_coverage") or {}
@@ -1226,6 +1035,8 @@ def _select_best_bank_reconciliation(hybrid_check, legacy_check, hybrid_error=No
         financial_check["parser_engine_used"] = "BANK_PARSER_HYBRID_V2"
         financial_check["discovery_source"] = "HYBRID_GEOMETRIC_BLUEPRINT_ENGINE"
         financial_check["schema_confidence"] = compute_empirical_schema_confidence_from_fallback({}, legacy_check)
+        if hybrid_error:
+            financial_check["bank_parser_error"] = hybrid_error
         return financial_check
 
     h_tx_list = list(hybrid_check.get("transactions") or [])
@@ -1308,78 +1119,9 @@ def _select_best_bank_reconciliation(hybrid_check, legacy_check, hybrid_error=No
         "final_reconciled_rows": len(financial_check.get("transactions") or []),
         "pages_recovered_by_secondary_path": pages_recovered,
     }
-    if not isinstance(hybrid_check, dict):
-        financial_check = legacy_check
-        financial_check["parser_engine_used"] = "BANK_PARSER_HYBRID_V2"
-        financial_check["discovery_source"] = "HYBRID_GEOMETRIC_BLUEPRINT_ENGINE"
-        financial_check["schema_confidence"] = compute_empirical_schema_confidence_from_fallback({}, legacy_check)
-        if hybrid_error:
-            financial_check["bank_parser_error"] = hybrid_error
-        return financial_check
     if hybrid_error:
         financial_check["bank_parser_error"] = hybrid_error
     return financial_check
-
-# 6. PURE NUMPY + PIL KYC PORTRAIT & DOCUMENT VERIFIERS 
-def preprocess_id_card_image_for_ocr(image_path: str) -> str:
-    img_bgr = cv2.imread(image_path)
-    if img_bgr is None:
-        return image_path
-
-    h, w = img_bgr.shape[:2]
-    max_dim = max(h, w)
-    if max_dim > 1100:
-        scale = 1050.0 / float(max_dim)
-        img_bgr = cv2.resize(img_bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-    elif max_dim < 650:
-        scale = 800.0 / float(max(1, max_dim))
-        img_bgr = cv2.resize(img_bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-
-    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-    lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-    if lap_var < 110.0:
-        lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB)
-        l_ch, a_ch, b_ch = cv2.split(lab)
-        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-        enhanced = cv2.cvtColor(cv2.merge((clahe.apply(l_ch), a_ch, b_ch)), cv2.COLOR_LAB2BGR)
-        blur = cv2.GaussianBlur(enhanced, (0, 0), sigmaX=1.2, sigmaY=1.2)
-        img_bgr = cv2.addWeighted(enhanced, 1.5, blur, -0.5, 0)
-
-    out_path = f"{image_path}_fast_ocr.jpg"
-    cv2.imwrite(out_path, img_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
-    return out_path
-
-
-def _heal_and_extract_pan(text: str) -> str | None:
-    if not text:
-        return None
-    up = text.upper()
-    m_exact = re.search(r"\b([A-Z]{3}[PCHFATBLJG][A-Z]\d{4}[A-Z])\b", up)
-    if m_exact:
-        return m_exact.group(1)
-    m_std = re.search(r"\b([A-Z]{5}\d{4}[A-Z])\b", up)
-    if m_std:
-        return m_std.group(1)
-
-    letter_fix = str.maketrans({"0": "O", "1": "I", "5": "S", "8": "B", "2": "Z", "6": "G"})
-    digit_fix = str.maketrans({"O": "0", "Q": "0", "D": "0", "I": "1", "L": "1", "S": "5", "B": "8", "Z": "2", "G": "6"})
-    candidates = list(re.findall(r"\b[A-Z0-9]{10}\b", up))
-    for m_sp in re.finditer(r"\b([A-Z0-9]{5})\s+([A-Z0-9]{4})\s*([A-Z0-9])\b", up):
-        candidates.append(f"{m_sp.group(1)}{m_sp.group(2)}{m_sp.group(3)}")
-
-    for tok in candidates:
-        if len(tok) != 10 or sum(1 for c in tok if c.isdigit()) >= 7:
-            continue
-        first5 = tok[:5].translate(letter_fix)
-        mid4 = tok[5:9].translate(digit_fix)
-        last1 = tok[9].translate(letter_fix)
-        if first5.isalpha() and mid4.isdigit() and last1.isalpha() and first5[3] in "PCHFATBLJG":
-            return f"{first5}{mid4}{last1}"
-    return None
-
-
-def _has_12_digit_uid_pattern(text: str) -> bool:
-    return _extract_12_digit_uid(text) is not None
 
 
 def _is_unmistakably_bank_statement(full_text: str, filename: str = "") -> bool:
@@ -1475,37 +1217,7 @@ def reconcile_salary_slip_spans(page_spans, y_tolerance=14.0):
             net_candidates.sort(key=lambda x: x[0])
             net_pay = net_candidates[0][1]
             used_net_span_ids.add(net_candidates[0][2])
-            page_spans.sort(key=lambda s: (s["cy_points"], s["cx_points"]))
-            skip_sp = set()
-            stitched_spans = []
-            for idx_s, sp in enumerate(page_spans):
-                if idx_s in skip_sp:
-                    continue
-                t1 = sp["text"].strip()
-                if sp["cx_norm"] <= 0.35 and re.match(r"^\d{1,2}[/\-][A-Za-z]{3}[/\-]20?$", t1, re.I):
-                    for j_s in range(idx_s + 1, min(len(page_spans), idx_s + 14)):
-                        if j_s in skip_sp:
-                            continue
-                        sp2 = page_spans[j_s]
-                        if 0 < (sp2["cy_points"] - sp["cy_points"]) <= 18.0 and abs(sp2["cx_points"] - sp["cx_points"]) <= 26.0:
-                            t2 = sp2["text"].strip()
-                            if re.match(r"^\d{2,3}$", t2) and len(t1.split("/")[-1]) + len(t2) == 4:
-                                sp["text"] = t1 + t2
-                                skip_sp.add(j_s)
-                                break
-                elif sp["cx_norm"] >= 0.55 and re.match(r"^[+-]?(?:\d{1,3}(?:,\d{2,3})+|\d{3,})\.?$", t1):
-                    for j_s in range(idx_s + 1, min(len(page_spans), idx_s + 14)):
-                        if j_s in skip_sp:
-                            continue
-                        sp2 = page_spans[j_s]
-                        if 0 < (sp2["cy_points"] - sp["cy_points"]) <= 18.0 and abs(sp2["cx_points"] - sp["cx_points"]) <= 30.0:
-                            t2 = sp2["text"].strip()
-                            if (t1.endswith(".") and re.match(r"^\d{2}$", t2)) or ("," in t1 and re.match(r"^\.\d{2}$", t2)):
-                                sp["text"] = t1.rstrip(".") + "." + t2.lstrip(".")
-                                skip_sp.add(j_s)
-                                break
-                stitched_spans.append(sp)
-            page_spans = stitched_spans
+
     rows = group_into_rows(page_spans, y_tolerance=y_tolerance)
     for row in rows:
         row_text = " ".join(s["text"].lower() for s in row)
