@@ -7,23 +7,26 @@ def reconcile_spans(pages_spans, y_tolerance=6.0, full_text=""):
     issues = []
     detailed_issues = []
     transactions = []
-    
-    from multiformated_reconciliation import (
+
+    from bank_parser.reconcile_math import (
         extract_summary_from_full_text,
         extract_summary_cards,
         Stitch_Vertical_Wrapped_Numbers,
-        group_into_rows,
-        DATE_RE,
-        normalize_ocr_amount_str,
         run_math_checks,
     )
-    from core.money_utils import parse_amount_with_sign, parse_amount
-    from kyc.salary_slip_verifier import parse_amount
+    from core.money_utils import (
+        DATE_RE,
+        group_into_rows,
+        normalize_ocr_amount_str,
+        parse_amount,
+        parse_amount_with_sign,
+    )
+
     summary = {
         "opening_balance": [],
         "summary_credits": [],
         "summary_debits": [],
-        "closing_balance": []
+        "closing_balance": [],
     }
 
     if full_text:
