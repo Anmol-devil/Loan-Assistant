@@ -872,7 +872,7 @@ if st.session_state.get("active_page") == "Document Extractor":
     st.markdown("""
     <div class="top-bar">
         <div class="top-pill">🧾 Module 2: Universal Document Extractor</div>
-        <div class="top-secure-pill">🛡️ DocVortex • RapidOCR • Structured Summary</div>
+        <div class="top-secure-pill">🛡️ DocVortex • RapidOCR • Tesseract • Structured Summary</div>
     </div>
     <div class="page-hdr">
         <h2>🧾 Document Extractor</h2>
@@ -880,7 +880,7 @@ if st.session_state.get("active_page") == "Document Extractor":
     </div>
     """, unsafe_allow_html=True)
 
-    c_up, c_cfg = st.columns([2.3, 1.0])
+    c_up, c_cfg = st.columns([2.2, 1.1])
     with c_up:
         ai_file = st.file_uploader(
             "Upload Document (PDF, PNG, JPG, JPEG, DOCX, XLSX, CSV)",
@@ -889,19 +889,30 @@ if st.session_state.get("active_page") == "Document Extractor":
         )
     with c_cfg:
         st.markdown("<div class='saas-card'>", unsafe_allow_html=True)
-        use_glm_ocr = st.toggle("Use Local Ollama GLM-OCR", value=False)
-        st.caption("Off = DocVortex (native) + RapidOCR (scans). On = Local Ollama `glm-ocr:q8_0` for scans.")
+        ocr_mode_label = st.select_slider(
+            "OCR Precision Mode",
+            options=["Fast", "Accurate", "Max"],
+            value="Accurate",
+            key="ocr_mode_slider",
+        )
+        ocr_mode = ocr_mode_label.lower()
+        mode_captions = {
+            "fast": "Single engine (RapidOCR) on original image — fastest speed.",
+            "accurate": "Cross-checks RapidOCR + Tesseract on deskewed, normalized scans.",
+            "max": "Multi-variant + 1.4x multi-scale weighted voting — best for blurry scans.",
+        }
+        st.caption(mode_captions[ocr_mode])
         st.markdown("</div>", unsafe_allow_html=True)
 
     if ai_file:
-        file_sig = f"{ai_file.name}_{len(ai_file.getvalue())}_{use_glm_ocr}"
+        file_sig = f"{ai_file.name}_{len(ai_file.getvalue())}_{ocr_mode}"
         if st.session_state.get("ai_last_sig") != file_sig:
             suffix = os.path.splitext(ai_file.name)[1].lower()
             with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
                 tmp.write(ai_file.getbuffer())
                 tmp_path = tmp.name
             try:
-                with st.spinner("Extracting uploaded document & running financial/KYC engine..."):
+                with st.spinner(f"Extracting uploaded document ({ocr_mode_label} mode) & running financial/KYC engine..."):
                     lock_info = check_password_protection(tmp_path)
                     if lock_info["is_protected"]:
                         st.warning(
@@ -911,7 +922,11 @@ if st.session_state.get("active_page") == "Document Extractor":
                             "*(Password unlock support will be added in an upcoming update.)*"
                         )
                         st.stop()
-                    ext_res = extract_universal_document(tmp_path, use_glm_ocr=use_glm_ocr)
+                    ext_res = extract_universal_document(
+                        tmp_path,
+                        use_glm_ocr=False,
+                        ocr_mode=ocr_mode,
+                    )
                     fin_rec, id_card, doc_code = {}, {}, "UNKNOWN_DOCUMENT"
                     if suffix in (".pdf", ".png", ".jpg", ".jpeg", ".docx"):
                         raw_rep = verify_any_file(tmp_path, original_filename=ai_file.name, use_llm=True)

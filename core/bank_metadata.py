@@ -76,7 +76,16 @@ BAD_BRANCH_WORDS = {
     "details", "detail", "info", "information", "summary", "name",
     "code", "address", "ifsc", "micr", "phone", "email", "contact",
     "manager", "office", "number", "no", "id", "n/a", "na", "none",
+    "unknown", "null", "branch", "branch id", "branch code", "branch name",
+    "branch address", "branch details", "branch no", "home branch",
+    "customer id", "cust id", "account no", "account number",
 }
+
+_BAD_BRANCH_SUBSTRINGS = (
+    "branch id", "branch code", "branch name", "branch address", "branch details",
+    "account type", "account no", "account number", "customer id", "cust id",
+    "currency", "statement date", "statement period", "ifsc", "micr", "nominee",
+)
 
 _KEEP_UPPER_ENTITY_TOKENS = {
     "SM", "K2", "LLP", "PVT", "PVT.", "LTD", "LTD.", "HUF", "PROP",
@@ -181,35 +190,41 @@ def normalize_issuing_bank_name(
 
 _normalize_issuing_bank_name = normalize_issuing_bank_name
 
+def is_valid_branch_name(cand: Optional[str]) -> bool:
+    if not cand:
+        return False
+    cleaned = re.sub(r"[ \t]+", " ", str(cand)).strip(" :-|.,")
+    low = cleaned.lower()
+    if len(cleaned) < 3 or low in BAD_BRANCH_WORDS:
+        return False
+    if any(tok in low for tok in _BAD_BRANCH_SUBSTRINGS):
+        return False
+    if sum(1 for ch in cleaned if ch.isalpha()) < 3:
+        return False
+    return True
+
 
 def extract_branch_name(pre_table_text: str) -> Optional[str]:
     if not pre_table_text:
         return None
-    m_br = re.search(
-        r"\b(?:Branch\s*Name|Home\s*Branch|Account\s*Branch|Base\s*Branch)\b[\s:\|\-]+([A-Za-z][A-Za-z0-9 \t,\.\-&/]{2,50})",
-        pre_table_text,
-        re.IGNORECASE,
+    patterns = (
+        r"\b(?:Branch\s*Name|Home\s*Branch|Account\s*Branch|Base\s*Branch)\b[ \t]*[:\|\-]+[ \t]*([A-Za-z][A-Za-z0-9 \t,\.\-&/]{2,50})",
+        r"\b(?:Branch\s*Name|Home\s*Branch|Account\s*Branch|Base\s*Branch)\b[ \t]+([A-Za-z][A-Za-z0-9 \t,\.\-&/]{2,50})",
+        r"\bBranch\b[ \t]*[:\|\-]+[ \t]*([A-Za-z][A-Za-z0-9 \t,\.\-&/]{2,50})",
     )
-    if not m_br:
-        m_br = re.search(
-            r"\bBranch\b\s*[:\|\-]+[\s:\|\-]*([A-Za-z][A-Za-z0-9 \t,\.\-&/]{2,50})",
-            pre_table_text,
-            re.IGNORECASE,
-        )
-    if not m_br:
-        return None
-    cand_br = re.sub(r"[ \t]+", " ", m_br.group(1).splitlines()[0].split("|")[0]).strip(" :-|.,")
-    if (
-        cand_br
-        and cand_br.lower() not in BAD_BRANCH_WORDS
-        and not any(
-            k in cand_br.lower()
-            for k in ("account type", "account no", "account number", "currency", "statement date", "ifsc", "micr")
-        )
-    ):
-        return cand_br.upper()
+    for pat in patterns:
+        for m_br in re.finditer(pat, pre_table_text, re.IGNORECASE):
+            raw_val = m_br.group(1).splitlines()[0].split("|")[0]
+            raw_val = re.split(
+                r"\b(?:Branch\s*ID|Branch\s*Code|IFSC|MICR|Account\s*No|Customer\s*ID|Cust\s*ID|Currency)\b",
+                raw_val,
+                maxsplit=1,
+                flags=re.IGNORECASE,
+            )[0]
+            cand_br = re.sub(r"[ \t]+", " ", raw_val).strip(" :-|.,")
+            if is_valid_branch_name(cand_br):
+                return cand_br.upper()
     return None
-
 
 def clean_ocr_person_name(raw_name: str) -> Tuple[str, float]:
     if not raw_name:

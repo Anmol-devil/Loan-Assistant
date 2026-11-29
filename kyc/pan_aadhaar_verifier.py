@@ -238,6 +238,13 @@ def _verify_pan_card_document(full_text: str, filename: str = "", file_path: str
         "permanent account", "account number", "number card", "signature",
         "date of birth", "month", "year", "जन्म", "आयकर", "विभाग", "भारत", "सरकार",
         "स्थायी", "लेखा", "संख्या", "हस्ताक्षर",
+        "please", "inform", "return", "lost", "found", "if this", "this card",
+        "nsdl", "protean", "utiitsl", "services", "service", "unit", "helpline",
+        "website", "www", "http", "email", "toll", "free", "call", "visit",
+        "digitally", "signed", "valid", "proof", "identity", "address", "note",
+        "important", "cut along", "dotted", "property", "taxpayer", "e-gov",
+        "egov", "mumbai", "pune", "vashi", "navi", "sector", "plot", "building",
+        "floor", "road", "marg", "pin", "code", "qr",
     )
 
     def _clean_pan_person_line(s: str) -> str | None:
@@ -252,11 +259,50 @@ def _verify_pan_card_document(full_text: str, filename: str = "", file_path: str
         if _heal_and_extract_pan(cleaned_s):
             return None
         words = cleaned_s.split()
+        if not words or max(len(w) for w in words) < 3:
+            return None
+        if sum(1 for ch in low if ch in "aeiouy") == 0:
+            return None
+        if len(words) >= 2 and len(set(w.lower() for w in words)) == 1:
+            return None
+        if sum(1 for w in words if len(w) == 1) >= 3:
+            return None
         if len(words) == 1 and len(words[0]) <= 5:
             vowels = sum(1 for ch in words[0].lower() if ch in "aeiou")
             if vowels <= 1 or re.search(r"(.)\1", words[0].lower()):
                 return None
         return cleaned_s
+
+    for idx, ln in enumerate(candidate_lines):
+        low_l = ln.lower()
+        if "father" in low_l or "पिता" in low_l:
+            if ":" in ln and not father_name:
+                after_col = _clean_pan_person_line(ln.split(":", 1)[1])
+                if after_col and after_col != holder_name:
+                    father_name = after_col
+            if not father_name and idx + 1 < len(candidate_lines):
+                for k in range(idx + 1, min(len(candidate_lines), idx + 5)):
+                    nxt_low = candidate_lines[k].lower()
+                    if (dob_str and dob_str in candidate_lines[k]) or "date of birth" in nxt_low or "signature" in nxt_low:
+                        break
+                    cand_f = _clean_pan_person_line(candidate_lines[k])
+                    if cand_f and cand_f != holder_name:
+                        father_name = cand_f
+                        break
+        elif (re.search(r"\bname\b", low_l) or "नाम" in low_l) and "father" not in low_l and "पिता" not in low_l:
+            if ":" in ln and not holder_name:
+                after_col = _clean_pan_person_line(ln.split(":", 1)[1])
+                if after_col:
+                    holder_name = after_col
+            if not holder_name and idx + 1 < len(candidate_lines):
+                for k in range(idx + 1, min(len(candidate_lines), idx + 5)):
+                    nxt_low = candidate_lines[k].lower()
+                    if "father" in nxt_low or "पिता" in nxt_low:
+                        break
+                    cand_h = _clean_pan_person_line(candidate_lines[k])
+                    if cand_h:
+                        holder_name = cand_h
+                        break
 
     for idx, ln in enumerate(candidate_lines):
         low_l = ln.lower()

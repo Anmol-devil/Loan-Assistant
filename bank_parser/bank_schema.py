@@ -19,6 +19,7 @@ from core.bank_metadata import (
     _is_address_or_branch_line,
     _normalize_issuing_bank_name,
     _format_entity_title,
+    is_valid_branch_name
 )
 
 HEADER_LINE_CHECK_RE = re.compile(
@@ -641,8 +642,7 @@ def discover_and_ground_blueprint(
     if not det_blueprint["document_identity"].get("branch_name") and llm_id.get("branch_name"):
         cand_br = str(llm_id["branch_name"]).strip(" :-|.,")
         br_tokens = re.findall(r"[a-z]{3,}", cand_br.lower())
-        bad_br = {"details", "detail", "info", "information", "summary", "branch", "address", "code", "unknown", "none", "n/a"}
-        if cand_br and cand_br.lower() not in bad_br and br_tokens:
+        if is_valid_branch_name(cand_br) and br_tokens:
             if any(t in header_alpha_tokens for t in br_tokens):
                 det_blueprint["document_identity"]["branch_name"] = cand_br.upper()
 
