@@ -12,13 +12,13 @@ def reconcile_spans(pages_spans, y_tolerance=6.0, full_text=""):
         extract_summary_from_full_text,
         extract_summary_cards,
         Stitch_Vertical_Wrapped_Numbers,
-        parse_amount,
         group_into_rows,
         DATE_RE,
-        parse_amount_with_sign,
         normalize_ocr_amount_str,
         run_math_checks,
     )
+    from core.money_utils import parse_amount_with_sign, parse_amount
+    from kyc.salary_slip_verifier import parse_amount
     summary = {
         "opening_balance": [],
         "summary_credits": [],
