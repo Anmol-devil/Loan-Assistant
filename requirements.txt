@@ -10,6 +10,7 @@ openai
 opencv-python-headless
 rapidocr>=2.0.0
 onnxruntime
+pytesseract
 pypdfium2
 docvortex
 polars
