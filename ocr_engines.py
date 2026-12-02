@@ -1,23 +1,3 @@
-"""
-ocr_engines.py - LOCAL-ONLY, pluggable OCR layer for the Loan Assistant.
-
-Nothing in this file calls an LLM or any web API. Every engine runs on the machine that runs the
-code (CPU is fine; a GPU is used automatically by the engines that support it). Model weights are
-downloaded once on first use by Paddle/docTR/EasyOCR - pre-download them if the machine is air-gapped.
-
-Engines (all free / open source), used only if installed:
-    rapidocr   - ONNX, light and fast          pip install rapidocr_onnxruntime
-    tesseract  - classic LSTM OCR              apt install tesseract-ocr (+ tesseract-ocr-hin) ; pip install pytesseract
-    paddleocr  - PP-OCR, very accurate         pip install paddlepaddle paddleocr
-    doctr      - Mindee docTR (PyTorch)        pip install "python-doctr[torch]"
-    easyocr    - EasyOCR, English + Hindi      pip install easyocr
-
-Modes:
-    fast      one engine (RapidOCR), one image variant
-    accurate  best single engine available (Paddle > docTR > Rapid), cleaned image
-    max       EVERY installed engine on several cleaned image variants, merged by weighted voting
-              (slow - minutes for a long statement - but this is where the accuracy comes from)
-"""
 from __future__ import annotations
 
 import logging
@@ -356,7 +336,6 @@ class PaddleOCREngine(OCREngine):
                     if s:
                         spans.append(s)
         return spans
-
 
 class DocTREngine(OCREngine):
     """UNTESTED adapter (docTR documented export format)."""

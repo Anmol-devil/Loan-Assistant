@@ -52,11 +52,11 @@ def preprocess_id_card_image_for_ocr(image_path: str) -> str:
 
     h, w = img_bgr.shape[:2]
     max_dim = max(h, w)
-    if max_dim > 1100:
-        scale = 1050.0 / float(max_dim)
+    if max_dim > 1600:
+        scale = 1500.0 / float(max_dim)
         img_bgr = cv2.resize(img_bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
     elif max_dim < 650:
-        scale = 800.0 / float(max(1, max_dim))
+        scale = 900.0 / float(max(1, max_dim))
         img_bgr = cv2.resize(img_bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
 
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
@@ -224,8 +224,11 @@ def _verify_pan_card_document(full_text: str, filename: str = "", file_path: str
 
     raw_lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
     header_anchor_idx = -1
-    for idx, ln in enumerate(raw_lines):
-        low_l = ln.lower()
+    top_scan_limit = min(len(raw_lines), max(8, len(raw_lines) // 2))
+    for idx in range(top_scan_limit):
+        low_l = raw_lines[idx].lower()
+        if any(b in low_l for b in ("services unit", "return to", "lost", "nsdl", "protean", "utiitsl")):
+            continue
         if any(
             h_k in low_l
             for h_k in ("income tax", "incometax", "govt. of india", "govt of india", "government of india", "department")
@@ -242,24 +245,30 @@ def _verify_pan_card_document(full_text: str, filename: str = "", file_path: str
         "nsdl", "protean", "utiitsl", "services", "service", "unit", "helpline",
         "website", "www", "http", "email", "toll", "free", "call", "visit",
         "digitally", "signed", "valid", "proof", "identity", "address", "note",
-        "important", "cut along", "dotted", "property", "taxpayer", "e-gov",
-        "egov", "mumbai", "pune", "vashi", "navi", "sector", "plot", "building",
-        "floor", "road", "marg", "pin", "code", "qr",
+        "important", "cut along", "dotted", "property", "taxpayer", "details",
+    )
+    non_name_words = {
+        "as", "on", "of", "the", "for", "with", "from", "this", "that", "your",
+        "details", "detail", "please", "inform", "return", "lost", "found",
+        "card", "number", "date", "birth", "name", "father", "fathers", "sign",
+        "signature", "male", "female", "valid", "issued", "updated", "printed",
+    }
+    back_card_markers = (
+        "please inform", "return to", "if this card", "lost/found", "lost / found",
+        "pan services unit", "nsdl", "protean", "utiitsl", "cut along",
     )
 
     def _clean_pan_person_line(s: str) -> str | None:
         cleaned_s = _split_concatenated_indian_name(s)
-        if len(cleaned_s) < 5 or len(cleaned_s) > 45:
+        if len(cleaned_s) < 4 or len(cleaned_s) > 45:
             return None
         low = cleaned_s.lower()
         if any(b in low for b in bad_pan_phrases):
             return None
-        if low in ("name", "fathers name", "father name", "holder name", "card", "male", "female", "hlle", "sign", "signature"):
-            return None
-        if _heal_and_extract_pan(cleaned_s):
-            return None
-        words = cleaned_s.split()
+        words = [w.strip(".") for w in cleaned_s.split() if w.strip(".")]
         if not words or max(len(w) for w in words) < 3:
+            return None
+        if set(w.lower() for w in words) & non_name_words:
             return None
         if sum(1 for ch in low if ch in "aeiouy") == 0:
             return None
@@ -267,33 +276,50 @@ def _verify_pan_card_document(full_text: str, filename: str = "", file_path: str
             return None
         if sum(1 for w in words if len(w) == 1) >= 3:
             return None
+        if _heal_and_extract_pan(cleaned_s):
+            return None
         if len(words) == 1 and len(words[0]) <= 5:
             vowels = sum(1 for ch in words[0].lower() if ch in "aeiou")
             if vowels <= 1 or re.search(r"(.)\1", words[0].lower()):
                 return None
         return cleaned_s
 
+    father_label_idx = None
     for idx, ln in enumerate(candidate_lines):
         low_l = ln.lower()
         if "father" in low_l or "पिता" in low_l:
-            if ":" in ln and not father_name:
-                after_col = _clean_pan_person_line(ln.split(":", 1)[1])
-                if after_col and after_col != holder_name:
-                    father_name = after_col
+            if father_label_idx is None:
+                father_label_idx = idx
+            after_f = re.sub(
+                r"^.*?(?:father'?s?\s*name|पिता\s*का\s*नाम|father|पिता)\s*[:/\-\|]*\s*",
+                "",
+                ln,
+                flags=re.I,
+            ).strip()
+            if after_f and not father_name:
+                cand_f = _clean_pan_person_line(after_f)
+                if cand_f and cand_f != holder_name:
+                    father_name = cand_f
             if not father_name and idx + 1 < len(candidate_lines):
                 for k in range(idx + 1, min(len(candidate_lines), idx + 5)):
                     nxt_low = candidate_lines[k].lower()
-                    if (dob_str and dob_str in candidate_lines[k]) or "date of birth" in nxt_low or "signature" in nxt_low:
+                    if (
+                        (dob_str and dob_str in candidate_lines[k])
+                        or "date of birth" in nxt_low
+                        or "signature" in nxt_low
+                        or any(m in nxt_low for m in back_card_markers)
+                    ):
                         break
                     cand_f = _clean_pan_person_line(candidate_lines[k])
                     if cand_f and cand_f != holder_name:
                         father_name = cand_f
                         break
         elif (re.search(r"\bname\b", low_l) or "नाम" in low_l) and "father" not in low_l and "पिता" not in low_l:
-            if ":" in ln and not holder_name:
-                after_col = _clean_pan_person_line(ln.split(":", 1)[1])
-                if after_col:
-                    holder_name = after_col
+            after_n = re.sub(r"^.*?(?:\bname\b|नाम)\s*[:/\-\|]*\s*", "", ln, flags=re.I).strip()
+            if after_n and not holder_name:
+                cand_h = _clean_pan_person_line(after_n)
+                if cand_h:
+                    holder_name = cand_h
             if not holder_name and idx + 1 < len(candidate_lines):
                 for k in range(idx + 1, min(len(candidate_lines), idx + 5)):
                     nxt_low = candidate_lines[k].lower()
@@ -304,37 +330,50 @@ def _verify_pan_card_document(full_text: str, filename: str = "", file_path: str
                         holder_name = cand_h
                         break
 
-    for idx, ln in enumerate(candidate_lines):
-        low_l = ln.lower()
-        if ("father" in low_l or "पिता" in low_l) and idx + 1 < len(candidate_lines):
-            for k in range(idx + 1, min(len(candidate_lines), idx + 3)):
-                cand_f = _clean_pan_person_line(candidate_lines[k])
-                if cand_f:
-                    father_name = cand_f
-                    break
-        elif (re.search(r"\bname\b", low_l) or "नाम" in low_l) and "father" not in low_l and "पिता" not in low_l:
-            if ":" in ln:
-                after_col = _clean_pan_person_line(ln.split(":", 1)[1])
-                if after_col and not holder_name:
-                    holder_name = after_col
-            if not holder_name and idx + 1 < len(candidate_lines):
-                for k in range(idx + 1, min(len(candidate_lines), idx + 3)):
-                    cand_h = _clean_pan_person_line(candidate_lines[k])
-                    if cand_h:
-                        holder_name = cand_h
-                        break
+    if not holder_name and father_label_idx is not None:
+        for k in range(father_label_idx - 1, max(-1, father_label_idx - 5), -1):
+            prev_ln = candidate_lines[k]
+            prev_low = prev_ln.lower()
+            if (pan_no and pan_no in prev_ln.upper()) or "permanent account" in prev_low:
+                break
+            if any(lbl in prev_low for lbl in ("name", "नाम", "income tax", "govt", "government")):
+                continue
+            cand_h = _clean_pan_person_line(prev_ln)
+            if cand_h and cand_h != father_name:
+                holder_name = cand_h
+                break
 
+    # General fallback: SKIP (do not break) on PAN number / "Permanent Account Number"
     if not holder_name:
         person_candidates = []
         for ln in candidate_lines:
             low_l = ln.lower()
-            if (dob_str and dob_str in ln) or "permanent account" in low_l or (pan_no and pan_no in ln.upper()):
+            if (
+                (dob_str and dob_str in ln)
+                or "date of birth" in low_l
+                or "signature" in low_l
+                or any(m in low_l for m in back_card_markers)
+            ):
                 break
+            if "permanent account" in low_l or (pan_no and pan_no in ln.upper()):
+                continue
             if any(k in low_l for k in ("father", "पिता", "name", "नाम", "dob", "birth")):
                 continue
             cand = _clean_pan_person_line(ln)
-            if cand and cand not in person_candidates:
+            if cand and cand != father_name and cand not in person_candidates:
                 person_candidates.append(cand)
+
+        if person_candidates:
+            if pan_no and len(pan_no) == 10 and pan_no[3] == "P" and len(person_candidates) > 1:
+                matched_5th = [c for c in person_candidates if c.split()[-1][0].upper() == pan_no[4]]
+                holder_name = matched_5th[0] if matched_5th else person_candidates[0]
+            else:
+                holder_name = person_candidates[0]
+            if not father_name and len(person_candidates) >= 2:
+                for c in person_candidates:
+                    if c != holder_name:
+                        father_name = c
+                        break
 
         if len(person_candidates) >= 2:
             holder_name = person_candidates[0]
@@ -520,8 +559,16 @@ def _verify_aadhaar_document(full_text: str, filename: str = "", file_path: str 
         "pahchan", "issued", "issue date", "download date", "proof", "identity", "citizenship",
         "verification", "online", "authentication", "scanning", "qr code", "offline", "xml",
         "should", "used", "download", "signature", "valid", "digitally", "signed", "information",
+        "details as on", "details", "print date", "updated", "my aadhaar", "my identity",
         "block", "society", "colony", "ballabgarh", "faridabad", "haryana",
+        "ward", "thana", "dist", "district", "post", "village", "tehsil", "bihar",
     )
+    aadhaar_non_name_words = {
+        "as", "on", "of", "the", "for", "with", "from", "this", "that", "your", "my",
+        "details", "detail", "date", "card", "number", "no", "id", "issued", "updated",
+        "printed", "print", "valid", "proof", "identity", "citizenship", "address",
+        "dist", "po", "ward", "thana", "pin", "code", "to", "mobile", "phone",
+    }
 
     def _clean_aadhaar_name_line(s: str) -> str | None:
         cleaned = _split_concatenated_indian_name(s)
@@ -530,7 +577,13 @@ def _verify_aadhaar_document(full_text: str, filename: str = "", file_path: str 
         low = cleaned.lower()
         if any(b in low for b in bad_aadhaar_phrases):
             return None
-        words = cleaned.split()
+        words = [w.strip(".") for w in cleaned.split() if w.strip(".")]
+        if not words or max(len(w) for w in words) < 3:
+            return None
+        if set(w.lower() for w in words) & aadhaar_non_name_words:
+            return None
+        if sum(1 for ch in low if ch in "aeiouy") == 0:
+            return None
         if len(words) == 1 and len(words[0]) <= 4:
             return None
         return cleaned
