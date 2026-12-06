@@ -5,6 +5,4 @@ __pycache__/
 venv/
 .pytest_cache/
 .DS_Store
-.catalystrc
-appsail_build/
-.streamlit 
+.streamlit/secrets.toml

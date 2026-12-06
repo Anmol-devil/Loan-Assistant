@@ -224,6 +224,17 @@ def extract_branch_name(pre_table_text: str) -> Optional[str]:
             cand_br = re.sub(r"[ \t]+", " ", raw_val).strip(" :-|.,")
             if is_valid_branch_name(cand_br):
                 return cand_br.upper()
+
+    m_above = re.search(
+        r"(?:^|\n)[ \t]*([A-Za-z][A-Za-z0-9 \t,\.\-&/]{2,40})[ \t]*\n[ \t]*Account\s*Branch\b",
+        pre_table_text,
+        re.IGNORECASE,
+    )
+    if m_above:
+        cand_above = re.sub(r"[ \t]+", " ", m_above.group(1)).strip(" :-|.,")
+        if is_valid_branch_name(cand_above):
+            return cand_above.upper()
+
     return None
 
 def clean_ocr_person_name(raw_name: str) -> Tuple[str, float]:
