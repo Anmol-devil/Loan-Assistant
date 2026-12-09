@@ -5,7 +5,7 @@ from typing import Optional, Tuple
 import docx
 import pymupdf
 
-from ocr_compat import run_ocr_normalized
+from extractor.ocr_compat import run_ocr_normalized
 
 # Single canonical IFSC-prefix -> Issuing Bank map (41 Indian & foreign banks)
 UNIVERSAL_IFSC_BANK_MAP = {

@@ -198,7 +198,7 @@ class RapidOCREngine(OCREngine):
         except Exception:
             pass
         try:
-            from ocr_compat import get_ocr_engine   # your existing wrapper, last resort
+            from extractor.ocr_compat import get_ocr_engine   # your existing wrapper, last resort
             self._engine, self._kind = get_ocr_engine(), "compat"
         except Exception:
             self._engine = None

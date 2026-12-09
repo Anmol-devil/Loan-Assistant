@@ -6,7 +6,7 @@ import json
 import pymupdf
 import numpy as np
 import docx
-from ocr_compat import run_ocr_normalized
+from extractor.ocr_compat import run_ocr_normalized
 from corporate_kyc_engines import (
     classify_financial_document,
     verify_gst_certificate,

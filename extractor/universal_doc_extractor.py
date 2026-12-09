@@ -30,7 +30,7 @@ except Exception:
         "SCBL": "Standard Chartered Bank", "JAKA": "Jammu & Kashmir Bank", "FDRL": "Federal Bank",
     }
 
-import ocr_engines
+import extractor.ocr_engines as ocr_engines
 
 logger = logging.getLogger(__name__)
 

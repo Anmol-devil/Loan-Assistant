@@ -10,7 +10,7 @@ from PIL import Image
 from core.doc_detector import detect_document_type
 from multiformated_reconciliation import analyze_document
 from module_aggregator import build_module1_output
-from universal_doc_extractor import extract_universal_document
+from extractor.universal_doc_extractor import extract_universal_document
 
 
 def check_password_protection(file_path: str) -> Dict[str, Any]:

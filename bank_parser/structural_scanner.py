@@ -4,7 +4,7 @@ from typing import Dict, List, Any, Tuple
 import numpy as np
 import pymupdf
 import docx
-from ocr_compat import run_ocr_normalized
+from extractor.ocr_compat import run_ocr_normalized
 
 DATE_TOKEN_RE = re.compile(
     r"^(?:(0?[1-9]|[12]\d|3[01])[-/\s\.]+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec|[A-Za-z]{3,9})[-/\s\.,]*\d{2,4}"

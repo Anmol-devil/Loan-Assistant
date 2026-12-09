@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional
 from core.docparser_adapter import get_stage0_adapter
 from module_aggregator import build_module1_output
 from multiformated_reconciliation import analyze_document
-from universal_doc_extractor import extract_universal_document
+from extractor.universal_doc_extractor import extract_universal_document
 
 CACHE_SCHEMA_VERSION = "4.3.1"
 CACHE_DIR = Path(os.getenv("DOCPARSER_OUTPUT", "parsed_output")) / "_loan_cache"

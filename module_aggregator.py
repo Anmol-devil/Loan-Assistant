@@ -4,7 +4,7 @@ import json
 import uuid
 import numpy as np
 
-from ocr_compat import run_ocr_normalized
+from extractor.ocr_compat import run_ocr_normalized
 ocr_engine = run_ocr_normalized
 from corporate_kyc_engines import classify_financial_document
 

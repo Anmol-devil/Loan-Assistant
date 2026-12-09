@@ -5,7 +5,7 @@ from forensics.image_forensics import verify_kyc_portrait_is_human
 from kyc.kyc_utils import _clean_indian_address_ocr, _split_concatenated_indian_name
 
 try:
-    from universal_doc_extractor import verhoeff_validate
+    from extractor.universal_doc_extractor import verhoeff_validate
 except Exception:
     verhoeff_validate = None
 
