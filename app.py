@@ -4,17 +4,20 @@ import html
 import json
 import datetime
 import tempfile
+import importlib
 import streamlit as st
 import pandas as pd
 from PIL import Image, ImageDraw
 import pymupdf
 from openai import OpenAI
 
-from multiformated_reconciliation import analyze_document as verify_any_file
-from module_aggregator import build_module1_output
-from universal_doc_extractor import extract_universal_document
-from core.doc_extractor import check_password_protection
-import importlib
+from core.document_service import (
+    extract_document_secure,
+    get_audit_attempts,
+    process_loan_document,
+    verify_audit_integrity,
+)
+
 import cross_document_verifier
 if not hasattr(cross_document_verifier, "verify_loan_dossier"):
     importlib.reload(cross_document_verifier)
@@ -254,6 +257,10 @@ st.markdown("""
         text-align: center;
         position: relative;
     }
+    .pipe-step-halted {
+        background: #fef2f2;
+        border-color: #ef4444;
+    }
     .pipe-check {
         position: absolute;
         top: -7px;
@@ -266,6 +273,9 @@ st.markdown("""
         font-size: 10px;
         line-height: 16px;
         font-weight: 800;
+    }
+    .pipe-check-halt {
+        background: #dc2626;
     }
     .pipe-st-num {
         font-size: 11px;
@@ -521,6 +531,172 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 
+# ==============================================================================
+# STAGE 0 SECURITY, PASSWORD UNLOCK & AUDIT LOG UI HELPERS
+# ==============================================================================
+def _pw_state_key(prefix: str, filename: str, size_bytes: int) -> str:
+    return f"_doc_pw_{prefix}_{filename}_{size_bytes}"
+
+
+def _extract_forensic_flags_from_m1(m1_out: dict) -> list[str]:
+    return [
+        f.get("original_signal") or f.get("reason") or ""
+        for f in (m1_out.get("structured_findings") or [])
+        if f.get("detector_id") in ("FAM_B_STRUCTURE_FORENSICS", "FAM_C_IMAGE_FORENSICS")
+    ]
+
+
+def _render_password_unlock_box(prefix: str, filename: str, size_bytes: int, message: str) -> None:
+    """Renders an in-memory password prompt; submitting reruns with the supplied password."""
+    pw_key = _pw_state_key(prefix, filename, size_bytes)
+    st.warning(f"🔒 **Password-Protected Document (`{filename}`)** — {message}")
+    with st.form(key=f"unlock_form_{pw_key}", clear_on_submit=True):
+        entered_pw = st.text_input(
+            "Enter document password (kept in memory only, never saved or logged)",
+            type="password",
+            placeholder="e.g., PAN or DOB format required by your bank",
+        )
+        submitted = st.form_submit_button("🔓 Unlock & Verify Document", width="stretch")
+    if submitted:
+        if entered_pw:
+            st.session_state[pw_key] = entered_pw
+            st.rerun()
+        else:
+            st.error("Please enter a password before clicking Unlock.")
+
+
+def _render_stage0_halt_if_needed(
+    result: dict,
+    prefix: str,
+    filename: str,
+    size_bytes: int,
+    *,
+    clear_password_on_success: bool = True,
+) -> bool:
+    """Returns True if Stage 0 halted processing (blocked, locked, or prose) and rendered the UI banner."""
+    status = result.get("status")
+    pw_key = _pw_state_key(prefix, filename, size_bytes)
+
+    if status == "BLOCKED_SECURITY":
+        st.session_state.pop(pw_key, None)
+        sec = result.get("stage0_security") or {}
+        st.error(f"🛑 **Blocked by Stage 0 Security Gate** — {result.get('message', 'File rejected by security policy.')}")
+        with st.expander("View Stage 0 Security Findings", expanded=True):
+            st.write(
+                f"**Attempt ID:** `{sec.get('attempt_id', 'N/A')}` | "
+                f"**Risk Score:** `{sec.get('score', 0)}` | "
+                f"**SHA-256:** `{(sec.get('sha256') or '')[:16]}...`"
+            )
+            for f in sec.get("findings") or []:
+                st.markdown(f"- **[{f.get('severity', 'info').upper()}] {f.get('title', f.get('code', 'Finding'))}:** {f.get('detail', '')}")
+        return True
+
+    if status == "PASSWORD_PROTECTED":
+        st.session_state.pop(pw_key, None)
+        _render_password_unlock_box(prefix, filename, size_bytes, result.get("message", "Password required."))
+        return True
+
+    if status == "REJECTED_NON_DOCUMENT":
+        st.session_state.pop(pw_key, None)
+        gate = result.get("stage0_content_gate") or {}
+        st.warning(
+            f"🚫 **Rejected by Stage 0 Content Gate (Not a Financial/KYC Document)** — "
+            f"{result.get('message', 'Uploaded file appears to be general prose or an article.')}"
+        )
+        st.caption(
+            f"Document Score: `{gate.get('document_score', 0):.2f}` | "
+            f"Prose Score: `{gate.get('prose_score', 0):.2f}` | "
+            f"Method: `{gate.get('method', 'rules')}`"
+        )
+        return True
+
+    if clear_password_on_success:
+        st.session_state.pop(pw_key, None)
+    return False
+
+
+def _render_stage0_status_strip(result: dict) -> None:
+    """Shows compact Stage 0 telemetry (cache hit, unlock status, advisory provenance notes)."""
+    sec = result.get("stage0_security") or {}
+    if not sec:
+        return
+
+    badges = ["✅ Stage 0 Security Passed"]
+    if sec.get("decrypted"):
+        badges.append("🔓 Unlocked In-Memory & Re-Scanned")
+    if result.get("cache_hit"):
+        badges.append("⚡ Instant SHA-256 Cache Hit")
+    elif sec.get("known_good_cached"):
+        badges.append("🛡️ Security Hash Cached")
+
+    st.caption("  •  ".join(badges))
+
+    prov_warnings = sec.get("provenance_warnings") or []
+    if prov_warnings:
+        with st.expander(f"ℹ️ Advisory Provenance Notes ({len(prov_warnings)})", expanded=False):
+            for w in prov_warnings:
+                st.markdown(f"- {w}")
+
+
+def render_audit_log_tab() -> None:
+    """Tamper-evident hash-chained SQLite audit log viewer."""
+    st.markdown("""
+    <div class="top-bar">
+        <div class="top-pill">🛡️ Stage 0: Tamper-Evident Security & Audit Log</div>
+        <div class="top-secure-pill">🔗 Hash-Chained SQLite • Immutable Trail</div>
+    </div>
+    <div class="page-hdr">
+        <h2>🛡️ Security & Processing Audit Log</h2>
+        <p>Every upload, security block, in-memory password unlock, content-gate rejection, and Module 1 verdict is hash-chained in SQLite.</p>
+    </div>
+    """, unsafe_allow_html=True)
+
+    col_v, col_r = st.columns([1, 3])
+    with col_v:
+        if st.button("🔍 Verify Hash-Chain Integrity", type="primary", width="stretch"):
+            st.session_state["_audit_verify_res"] = verify_audit_integrity()
+
+    verify_res = st.session_state.get("_audit_verify_res")
+    if verify_res:
+        with col_r:
+            if verify_res.get("ok"):
+                st.success(f"✅ Audit chain intact — {verify_res.get('count', 0)} verified event(s), zero tampering detected.")
+            else:
+                st.error(f"🚨 Audit chain integrity FAILED at seq `{verify_res.get('bad_seq')}`: {verify_res.get('reason')}")
+
+    f1, f2, f3 = st.columns([1, 1, 2])
+    with f1:
+        dec_filter = st.selectbox(
+            "Decision",
+            ["", "allow", "block", "needs_password"],
+            format_func=lambda x: "All Decisions" if x == "" else x.upper(),
+        )
+    with f2:
+        verdict_filter = st.selectbox(
+            "Verdict / Band",
+            ["", "clean", "low_risk", "needs_review", "high_risk", "blocked", "rejected_prose"],
+            format_func=lambda x: "All Verdicts" if x == "" else x,
+        )
+    with f3:
+        search_txt = st.text_input("Search filename / SHA-256", placeholder="e.g., Bank_statement or PAN")
+
+    rows = get_audit_attempts(limit=200, decision=dec_filter, verdict=verdict_filter, text=search_txt)
+    if not rows:
+        st.info("No audit log entries match the current filter yet. Upload a document in Document Checker or Extractor to populate the log.")
+        return
+
+    df = pd.DataFrame(rows)
+    st.dataframe(df, width="stretch", hide_index=True)
+
+    csv_bytes = df.to_csv(index=False).encode("utf-8")
+    st.download_button(
+        "⬇️ Export Audit Log (CSV)",
+        data=csv_bytes,
+        file_name="loan_assistant_audit_log.csv",
+        mime="text/csv",
+    )
+
+
 def render_kpi_card(icon: str, label: str, value: str, style_cls: str = ""):
     st.markdown(f"""
     <div class="kpi-card {style_cls}">
@@ -587,7 +763,10 @@ def draw_visual_findings_on_image(image_path, forensic_flags):
                 pass
     return img
 
+
+# ==============================================================================
 # SIDEBAR NAVIGATION
+# ==============================================================================
 with st.sidebar:
     st.markdown("""
     <div class="sb-brand">
@@ -599,7 +778,7 @@ with st.sidebar:
     </div>
     """, unsafe_allow_html=True)
 
-    if st.session_state.get("active_page") not in ("Document Checker", "Document Extractor"):
+    if st.session_state.get("active_page") not in ("Document Checker", "Document Extractor", "Audit Log"):
         st.session_state["active_page"] = "Document Checker"
 
     def _switch_page(target_page: str):
@@ -625,10 +804,21 @@ with st.sidebar:
         args=("Document Extractor",),
     )
 
+    st.button(
+        "🛡️ Security & Audit Log",
+        key="nav_btn_audit",
+        width="stretch",
+        type="primary" if cur_page == "Audit Log" else "secondary",
+        on_click=_switch_page,
+        args=("Audit Log",),
+    )
+
     m1_cls = "sb-mod-card sb-mod-active" if cur_page == "Document Checker" else "sb-mod-card"
     m2_cls = "sb-mod-card sb-mod-active" if cur_page == "Document Extractor" else "sb-mod-card"
+    m3_cls = "sb-mod-card sb-mod-active" if cur_page == "Audit Log" else "sb-mod-card"
     m1_chk = '<span style="color:#4ade80 !important; font-weight:800;">✓</span>' if cur_page == "Document Checker" else ""
     m2_chk = '<span style="color:#4ade80 !important; font-weight:800;">✓</span>' if cur_page == "Document Extractor" else ""
+    m3_chk = '<span style="color:#4ade80 !important; font-weight:800;">✓</span>' if cur_page == "Audit Log" else ""
 
     st.markdown(f"""
     <hr style="border-color:#1e293b; margin:14px 0;">
@@ -647,10 +837,18 @@ with st.sidebar:
         </div>
         {m2_chk}
     </div>
+    <div class="{m3_cls}">
+        <div>
+            <div style="font-size:13px; font-weight:700; color:#ffffff !important;">3 &nbsp; Security Audit Log</div>
+            <div style="font-size:11px; color:#94a3b8 !important;">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;(Stage 0 Chain)</div>
+        </div>
+        {m3_chk}
+    </div>
     """, unsafe_allow_html=True)
 
     inspection_mode = "Single Document Audit"
     tenant_choice = "default_lender"
+    use_result_cache = True
     if st.session_state["active_page"] == "Document Checker":
         st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
         inspection_mode = st.radio(
@@ -664,8 +862,24 @@ with st.sidebar:
             ["default_lender", "conservative_bank", "high_velocity_fintech"],
             key="tenant_choice_select",
         )
+        use_result_cache = st.toggle(
+            "Enable SHA-256 Result Cache",
+            value=True,
+            key="m1_use_result_cache",
+        )
 
+
+# ==============================================================================
+# MODULE 3: SECURITY & AUDIT LOG PAGE
+# ==============================================================================
+if st.session_state.get("active_page") == "Audit Log":
+    render_audit_log_tab()
+    st.stop()
+
+
+# ==============================================================================
 # MODULE 2 HELPERS: STRUCTURED SUMMARY & CONVERSATIONAL LLM Q&A
+# ==============================================================================
 def _ask_assistant_llm(
     question: str,
     context_summary: str,
@@ -872,7 +1086,7 @@ if st.session_state.get("active_page") == "Document Extractor":
     st.markdown("""
     <div class="top-bar">
         <div class="top-pill">🧾 Module 2: Universal Document Extractor</div>
-        <div class="top-secure-pill">🛡️ DocVortex • RapidOCR • Tesseract • Structured Summary</div>
+        <div class="top-secure-pill">🛡️ Stage 0 Guarded • DocVortex • RapidOCR • Structured Q&A</div>
     </div>
     <div class="page-hdr">
         <h2>🧾 Document Extractor</h2>
@@ -892,7 +1106,7 @@ if st.session_state.get("active_page") == "Document Extractor":
         ocr_mode_label = st.select_slider(
             "OCR Precision Mode",
             options=["Fast", "Accurate", "Max"],
-            value="Accurate",
+            value="Fast",
             key="ocr_mode_slider",
         )
         ocr_mode = ocr_mode_label.lower()
@@ -905,36 +1119,62 @@ if st.session_state.get("active_page") == "Document Extractor":
         st.markdown("</div>", unsafe_allow_html=True)
 
     if ai_file:
-        file_sig = f"{ai_file.name}_{len(ai_file.getvalue())}_{ocr_mode}"
+        file_sig = f"{ai_file.name}_{ai_file.size}_{ocr_mode}"
         if st.session_state.get("ai_last_sig") != file_sig:
             suffix = os.path.splitext(ai_file.name)[1].lower()
             with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
                 tmp.write(ai_file.getbuffer())
                 tmp_path = tmp.name
             try:
-                with st.spinner(f"Extracting uploaded document ({ocr_mode_label} mode) & running financial/KYC engine..."):
-                    lock_info = check_password_protection(tmp_path)
-                    if lock_info["is_protected"]:
-                        st.warning(
-                            f"🔒 **Password-Protected File Detected (`{ai_file.name}`)**\n\n"
-                            f"{lock_info['reason']} "
-                            "Please upload an unlocked copy of the document. "
-                            "*(Password unlock support will be added in an upcoming update.)*"
-                        )
-                        st.stop()
-                    ext_res = extract_universal_document(
+                with st.spinner(f"Running Stage 0 security check & extracting ({ocr_mode_label} mode)..."):
+                    pw_key = _pw_state_key("m2", ai_file.name, ai_file.size)
+                    supplied_pw = st.session_state.get(pw_key)
+
+                    # 1. Stage-0 guarded Universal Extraction (handles unlock & security scan)
+                    ext_res = extract_document_secure(
                         tmp_path,
-                        use_glm_ocr=False,
+                        original_filename=ai_file.name,
+                        password=supplied_pw,
                         ocr_mode=ocr_mode,
+                        include_spans=False,
+                        source="streamlit_extractor",
                     )
-                    fin_rec, id_card, doc_code = {}, {}, "UNKNOWN_DOCUMENT"
-                    if suffix in (".pdf", ".png", ".jpg", ".jpeg", ".docx"):
-                        raw_rep = verify_any_file(tmp_path, original_filename=ai_file.name, use_llm=True)
-                        raw_rep["original_filename"] = ai_file.name
-                        m1_data = build_module1_output(tmp_path, raw_rep, tenant_id="default_lender")
-                        id_card = m1_data.get("identity_card") or {}
-                        fin_rec = raw_rep.get("financial_reconciliation") or {}
+
+                    supports_module1 = suffix in (".pdf", ".png", ".jpg", ".jpeg", ".webp", ".docx")
+                    if _render_stage0_halt_if_needed(
+                        ext_res,
+                        "m2",
+                        ai_file.name,
+                        ai_file.size,
+                        clear_password_on_success=not supports_module1,
+                    ):
+                        st.stop()
+
+                    # 2. Enrich with Module 1 structured reconciliation for PDF/Image/DOCX
+                    id_card = {}
+                    fin_rec = {}
+                    doc_code = "UNKNOWN_DOCUMENT"
+                    stage0_display = ext_res
+
+                    if supports_module1:
+                        m1_res = process_loan_document(
+                            tmp_path,
+                            original_filename=ai_file.name,
+                            password=supplied_pw,
+                            tenant_id="default_lender",
+                            use_llm=True,
+                            use_cache=True,
+                            source="streamlit_extractor_enrich",
+                        )
+                        if _render_stage0_halt_if_needed(m1_res, "m2", ai_file.name, ai_file.size):
+                            st.stop()
+                        id_card = m1_res.get("identity_card") or {}
+                        fin_rec = m1_res.get("extracted_financials") or {}
                         doc_code = fin_rec.get("document_type") or id_card.get("doc_code", "UNKNOWN_DOCUMENT")
+                        stage0_display = m1_res
+                    else:
+                        doc_code = "SPREADSHEET"
+                        id_card = {"doc_category": f"Spreadsheet ({suffix.lstrip('.').upper()})"}
 
                     summary_md = _format_llm_style_summary(
                         doc_code,
@@ -951,6 +1191,10 @@ if st.session_state.get("active_page") == "Document Extractor":
                         "id_card": id_card,
                         "fin_rec": fin_rec,
                         "summary_md": summary_md,
+                        "stage0_view": {
+                            "cache_hit": stage0_display.get("cache_hit", False),
+                            "stage0_security": stage0_display.get("stage0_security") or {},
+                        },
                     }
                     st.session_state["ai_chat_history"] = [{"role": "assistant", "content": summary_md}]
             finally:
@@ -960,6 +1204,8 @@ if st.session_state.get("active_page") == "Document Extractor":
         data = st.session_state["ai_payload"]
         ext_res = data["ext_res"]
         ver = ext_res.get("verification") or {}
+
+        _render_stage0_status_strip(data.get("stage0_view") or {})
 
         k1, k2, k3, k4 = st.columns(4)
         with k1:
@@ -1029,11 +1275,13 @@ if st.session_state.get("active_page") == "Document Extractor":
     st.stop()
 
 
+# ==============================================================================
 # MODULE 1: AI DOCUMENT CHECKER (SINGLE DOCUMENT & MULTI-DOCUMENT FAMILY D)
+# ==============================================================================
 st.markdown("""
 <div class="top-bar">
     <div class="top-pill">📄 Module 1: Document Checker & Risk Calibration</div>
-    <div class="top-secure-pill">🛡️ Local • Secure • On-Premise</div>
+    <div class="top-secure-pill">🛡️ Stage 0 Security Gate • Local • On-Premise</div>
 </div>
 <div class="page-hdr">
     <h2>📄 AI Document Checker</h2>
@@ -1072,27 +1320,53 @@ if inspection_mode == "Single Document Audit":
     stage3_label = "Transaction<br>Extraction"
     if uploaded_file:
         suffix = os.path.splitext(uploaded_file.name)[1].lower()
-        file_kb = round(len(uploaded_file.getvalue()) / 1024.0, 1)
+        file_kb = round(uploaded_file.size / 1024.0, 1)
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
             tmp.write(uploaded_file.getbuffer())
             temp_path = tmp.name
 
         try:
-            with st.spinner("Running 5-Stage Verification Pipeline..."):
-                report = verify_any_file(temp_path, original_filename=uploaded_file.name)
-                if report.get("is_password_protected") or report.get("status") == "PASSWORD_PROTECTED":
-                    st.warning(
-                        f"🔒 **Password-Protected File Detected (`{uploaded_file.name}`)**\n\n"
-                        f"{report.get('message', 'This file is locked with a password.')} "
-                        "Please upload an unlocked copy of the document. "
-                        "*(Password unlock support will be added in an upcoming update.)*"
-                    )
+            pw_key = _pw_state_key("m1", uploaded_file.name, uploaded_file.size)
+            active_pw = st.session_state.get(pw_key)
+
+            with st.spinner("Running 5-Stage Security & Verification Pipeline..."):
+                m1_out = process_loan_document(
+                    temp_path,
+                    original_filename=uploaded_file.name,
+                    password=active_pw,
+                    tenant_id=tenant_choice,
+                    use_llm=True,
+                    use_cache=use_result_cache,
+                    source="streamlit_module1",
+                )
+
+            if m1_out.get("status") in ("BLOCKED_SECURITY", "PASSWORD_PROTECTED", "REJECTED_NON_DOCUMENT"):
+                with col_pipe:
+                    st.markdown("""
+                    <div class="saas-card">
+                        <div class="saas-card-title">▷ Processing Pipeline</div>
+                        <div class="pipe-wrap">
+                            <div class="pipe-step pipe-step-halted"><span class="pipe-check pipe-check-halt">!</span><div class="pipe-st-num">Stage 0</div><div class="pipe-st-lbl">Security Gate</div></div>
+                            <div class="pipe-arrow">→</div>
+                            <div class="pipe-step"><div class="pipe-st-num">Stage 1</div><div class="pipe-st-lbl">Document Scan</div></div>
+                            <div class="pipe-arrow">→</div>
+                            <div class="pipe-step"><div class="pipe-st-num">Stage 2</div><div class="pipe-st-lbl">AI Layout &<br>Schema</div></div>
+                            <div class="pipe-arrow">→</div>
+                            <div class="pipe-step"><div class="pipe-st-num">Stage 3</div><div class="pipe-st-lbl">Data / Ledger<br>Extraction</div></div>
+                            <div class="pipe-arrow">→</div>
+                            <div class="pipe-step"><div class="pipe-st-num">Stage 4</div><div class="pipe-st-lbl">Verification<br>(Families A–D)</div></div>
+                        </div>
+                    </div>
+                    """, unsafe_allow_html=True)
+                if _render_stage0_halt_if_needed(m1_out, "m1", uploaded_file.name, uploaded_file.size):
                     st.stop()
-                report["original_filename"] = uploaded_file.name
-                m1_out = build_module1_output(temp_path, report, tenant_id=tenant_choice)
+
+            # Clear in-memory password from session_state once unlocked & verified
+            st.session_state.pop(pw_key, None)
 
             id_card = m1_out["identity_card"]
-            fin_rec = report.get("financial_reconciliation", {})
+            fin_rec = m1_out.get("extracted_financials", {})
+            forensic_flags = _extract_forensic_flags_from_m1(m1_out)
             doc_code = fin_rec.get("document_type") or id_card.get("doc_code", "UNKNOWN_DOCUMENT")
 
             if doc_code != "BANK_STATEMENT":
@@ -1141,6 +1415,8 @@ if inspection_mode == "Single Document Audit":
                 </div>
             </div>
             """, unsafe_allow_html=True)
+
+            _render_stage0_status_strip(m1_out)
 
             if doc_code == "BANK_STATEMENT":
                 eng_used = fin_rec.get("parser_engine_used", "LEGACY_ENGINE")
@@ -1445,10 +1721,9 @@ if inspection_mode == "Single Document Audit":
                     det_cov = m1_out.get("detector_coverage", {})
                     fam_b_stat = det_cov.get("family_b_pdf_structure", "NOT_RUN")
                     fam_c_stat = det_cov.get("family_c_image_forensics", "NOT_APPLICABLE")
-                    flags = report.get("forensic_flags", [])
 
-                    if flags:
-                        fl_html = "".join(f"<div style='color:#b91c1c; font-size:12.5px; margin-bottom:6px;'>🚨 {html.escape(f)}</div>" for f in flags)
+                    if forensic_flags:
+                        fl_html = "".join(f"<div style='color:#b91c1c; font-size:12.5px; margin-bottom:6px;'>🚨 {html.escape(f)}</div>" for f in forensic_flags)
                     else:
                         fl_html = (
                             f"<div style='font-size:12.5px; color:#0f172a; margin-bottom:8px;'>"
@@ -1598,27 +1873,36 @@ if inspection_mode == "Single Document Audit":
             with tab_preview:
                 s_findings = m1_out.get("structured_findings", [])
                 if suffix in [".png", ".jpg", ".jpeg"]:
-                    annotated_img = draw_visual_findings_on_image(temp_path, report.get("forensic_flags", []))
+                    annotated_img = draw_visual_findings_on_image(temp_path, forensic_flags)
                     st.image(annotated_img, caption="Visual Inspection View", width="stretch")
                 elif suffix == ".pdf":
                     doc = pymupdf.open(temp_path)
-                    total_p = len(doc)
-                    flagged_pages = sorted({f["page"] for f in s_findings if f.get("page")})
-                    selected_page = st.selectbox(
-                        f"Select PDF Page to Inspect (1 to {total_p})",
-                        options=list(range(1, total_p + 1)),
-                        format_func=lambda p: f"Page {p} of {total_p}" + (" 🚨 [HAS FINDINGS]" if p in flagged_pages else " ✓ [Clean]"),
-                    )
-                    page_obj = doc[selected_page - 1]
-                    scale = 150 / 72.0
-                    pix = page_obj.get_pixmap(dpi=150)
-                    img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-                    draw = ImageDraw.Draw(img)
-                    for pf in [f for f in s_findings if f.get("page") == selected_page and f.get("bbox")]:
-                        x0, y0, x1, y1 = [c * scale for c in pf["bbox"]]
-                        draw.rectangle([x0 - 6, y0 - 6, x1 + 6, y1 + 6], outline=(220, 38, 38), width=4)
-                    st.image(img, caption=f"Page {selected_page} of {total_p}", width="stretch")
-                    doc.close()
+                    try:
+                        unlocked_for_preview = True
+                        if doc.needs_pass or doc.is_encrypted:
+                            unlocked_for_preview = bool(doc.authenticate(active_pw or ""))
+
+                        if not unlocked_for_preview:
+                            st.info("🔒 Visual page preview is hidden for this encrypted PDF because the password was cleared from memory after verification.")
+                        else:
+                            total_p = len(doc)
+                            flagged_pages = sorted({f["page"] for f in s_findings if f.get("page")})
+                            selected_page = st.selectbox(
+                                f"Select PDF Page to Inspect (1 to {total_p})",
+                                options=list(range(1, total_p + 1)),
+                                format_func=lambda p: f"Page {p} of {total_p}" + (" 🚨 [HAS FINDINGS]" if p in flagged_pages else " ✓ [Clean]"),
+                            )
+                            page_obj = doc[selected_page - 1]
+                            scale = 150 / 72.0
+                            pix = page_obj.get_pixmap(dpi=150)
+                            img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+                            draw = ImageDraw.Draw(img)
+                            for pf in [f for f in s_findings if f.get("page") == selected_page and f.get("bbox")]:
+                                x0, y0, x1, y1 = [c * scale for c in pf["bbox"]]
+                                draw.rectangle([x0 - 6, y0 - 6, x1 + 6, y1 + 6], outline=(220, 38, 38), width=4)
+                            st.image(img, caption=f"Page {selected_page} of {total_p}", width="stretch")
+                    finally:
+                        doc.close()
 
             with tab_raw:
                 st.json(m1_out)
@@ -1646,15 +1930,15 @@ if inspection_mode == "Single Document Audit":
             """, unsafe_allow_html=True)
 
 
-# ------------------------------------------------------------------------------
+# ==============================================================================
 # MODE 2: MULTI-DOCUMENT PACK CROSS-CHECK (FAMILY D)
-# ------------------------------------------------------------------------------
+# ==============================================================================
 else:
     st.markdown("#### 📁 Multi-Document Application Pack Verifier (Family D)")
     st.caption(
         "Upload 2 or more borrower documents (Bank Statement, PAN Card, Aadhaar Card, Salary Slip, "
         "GST REG-06 / GSTR-1 / GSTR-3B / GSTR-2B, Udyam, ITR, Form 3CB/3CD, Balance Sheet) "
-        "to run unified KYC, GST, banking, and income cross-checks."
+        "to run Stage 0 security screening + unified KYC, GST, banking, and income cross-checks."
     )
 
     col_up_pack, col_opt_pack = st.columns([2.6, 1.0])
@@ -1669,6 +1953,12 @@ else:
         st.markdown("<div class='saas-card'>", unsafe_allow_html=True)
         use_llm_pack = st.toggle("Use Stage 2 LLM for Bank PDFs", value=False, key="pack_use_llm")
         st.caption("Off = fast geometric parser (~1–2s/doc). On = Z.ai LLM layout blueprint for complex bank layouts.")
+        pack_password = st.text_input(
+            "Optional Pack Password (in-memory only)",
+            type="password",
+            placeholder="If any uploaded file is locked",
+            key="pack_optional_pw",
+        )
         st.markdown("</div>", unsafe_allow_html=True)
 
     if not uploaded_list:
@@ -1683,12 +1973,12 @@ else:
             temp_paths = []
             results = []
             doc_contracts = []
-            progress = st.progress(0, text="Starting Family D dossier pipeline...")
+            progress = st.progress(0, text="Starting Stage 0 + Family D dossier pipeline...")
             try:
                 for idx_u, uf in enumerate(uploaded_list):
                     progress.progress(
                         idx_u / len(uploaded_list),
-                        text=f"Analyzing {uf.name} ({idx_u + 1}/{len(uploaded_list)})...",
+                        text=f"Scanning & analyzing {uf.name} ({idx_u + 1}/{len(uploaded_list)})...",
                     )
                     ext = os.path.splitext(uf.name)[1].lower() or ".pdf"
                     with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as t:
@@ -1696,19 +1986,37 @@ else:
                         tmp_path = t.name
                         temp_paths.append(tmp_path)
 
-                    rep = verify_any_file(tmp_path, original_filename=uf.name, use_llm=use_llm_pack)
-                    if rep.get("is_password_protected") or rep.get("status") == "PASSWORD_PROTECTED":
+                    m1 = process_loan_document(
+                        tmp_path,
+                        original_filename=uf.name,
+                        password=pack_password or None,
+                        tenant_id=tenant_choice,
+                        use_llm=use_llm_pack,
+                        use_cache=use_result_cache,
+                        source="streamlit_family_d",
+                    )
+
+                    if m1.get("status") == "BLOCKED_SECURITY":
+                        progress.empty()
+                        st.error(f"🛑 **Blocked by Stage 0 Security Gate (`{uf.name}`)** — {m1.get('message', 'File rejected by security policy.')}")
+                        st.stop()
+
+                    if m1.get("status") == "PASSWORD_PROTECTED":
                         progress.empty()
                         st.warning(
-                            f"🔒 **Password-Protected File Detected (`{uf.name}`)**\n\n"
-                            f"{rep.get('message', 'This file is locked with a password.')} "
-                            "Please remove or replace this file with an unlocked copy to run Family D verification."
+                            f"🔒 **Password-Protected File Detected (`{uf.name}`)** — {m1.get('message', 'Enter the password in the Optional Pack Password box on the right and run again.')}"
                         )
                         st.stop()
-                    rep["original_filename"] = uf.name
-                    m1 = build_module1_output(tmp_path, rep, tenant_id=tenant_choice)
+
+                    if m1.get("status") == "REJECTED_NON_DOCUMENT":
+                        progress.empty()
+                        st.warning(
+                            f"🚫 **Rejected by Stage 0 Content Gate (`{uf.name}`)** — {m1.get('message', 'File appears to be general prose, not a financial/KYC document.')}"
+                        )
+                        st.stop()
+
                     m1["filename"] = uf.name
-                    results.append((uf.name, rep, m1))
+                    results.append((uf.name, m1))
                     doc_contracts.append(m1)
 
                 progress.progress(0.92, text="Running Family D cross-document verification...")
@@ -1736,7 +2044,7 @@ else:
             struct_findings = cross_rep.get("structured_findings") or []
 
             max_single_risk = max(
-                (float(m1.get("overall_document_risk_score") or 0.0) for _, _, m1 in results),
+                (float(m1.get("overall_document_risk_score") or 0.0) for _, m1 in results),
                 default=0.0,
             )
             fam_d_contrib = float(cross_rep.get("risk_score_contribution", 0)) / 100.0
@@ -1746,8 +2054,8 @@ else:
             )
 
             doc_alerts = []
-            for fname, rep, m1 in results:
-                fr = rep.get("financial_reconciliation") or {}
+            for fname, m1 in results:
+                fr = m1.get("extracted_financials") or {}
                 if (fr.get("audit_coverage") or {}).get("human_portrait_verified") == "FAILED":
                     doc_alerts.append(
                         f"Biometric Portrait Alert on **{fname}**: {fr.get('portrait_verification', 'Spoof detected')}"
@@ -1780,9 +2088,9 @@ else:
             for row_start in range(0, len(results), 4):
                 row_slice = results[row_start : row_start + 4]
                 pack_cols = st.columns(len(row_slice))
-                for idx_c, (fname, rep, m1) in enumerate(row_slice):
+                for idx_c, (fname, m1) in enumerate(row_slice):
                     ic = m1["identity_card"]
-                    fr = rep.get("financial_reconciliation", {})
+                    fr = m1.get("extracted_financials") or {}
                     d_code = fr.get("document_type") or ic.get("doc_code", "UNKNOWN")
                     with pack_cols[idx_c]:
                         if d_code == "BANK_STATEMENT":
@@ -1850,7 +2158,7 @@ else:
 
             with st.expander("<> Complete Module 1 Multi-Document JSON Payload"):
                 st.json({
-                    "identified_cards": [m1["identity_card"]["identity_badge"] for _, _, m1 in results],
+                    "identified_cards": [m1["identity_card"]["identity_badge"] for _, m1 in results],
                     "family_d_cross_check": cross_rep,
-                    "document_outputs": [m1 for _, _, m1 in results],
+                    "document_outputs": [m1 for _, m1 in results],
                 })

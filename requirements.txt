@@ -14,4 +14,10 @@ pytesseract
 pypdfium2
 docvortex
 polars
+pypdf
+cryptography
+psutil
+requests
+msoffcrypto-tool
+openpyxl
 # onnxruntime>=1.18.0,<1.22.0

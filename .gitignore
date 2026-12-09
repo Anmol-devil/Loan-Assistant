@@ -6,3 +6,6 @@ venv/
 .pytest_cache/
 .DS_Store
 .streamlit/secrets.toml
+.parsed_output/
+
+parsed_output/

@@ -10,7 +10,7 @@ from PIL import Image
 
 logger = logging.getLogger(__name__)
 
-Span = Dict[str, Any]   # {"text", "bbox":[x0,y0,x1,y1], "conf":0..1, "engine":str, "cx", "cy"}
+Span = Dict[str, Any] 
 
 ENGINE_WEIGHT = {"paddleocr": 1.00, "doctr": 0.95, "rapidocr": 0.85, "easyocr": 0.80, "tesseract": 0.70}
 ENGINE_PRIORITY_ACCURATE = ["paddleocr", "doctr", "rapidocr", "easyocr", "tesseract"]
@@ -599,8 +599,6 @@ def merge_runs(runs: List[List[Span]]) -> List[Span]:
 
     merged.sort(key=lambda s: (s["cy"], s["cx"]))
     return merged
-
-
 
 # ----------------------------------------------------------------------------------------------
 # page-level entry point

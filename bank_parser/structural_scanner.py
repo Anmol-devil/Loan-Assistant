@@ -29,7 +29,6 @@ HEADER_CANDIDATE_RE = re.compile(
     re.IGNORECASE,
 )
 
-
 def _normalize_font_name(font_name: str) -> str:
     if not font_name:
         return "Unknown"
