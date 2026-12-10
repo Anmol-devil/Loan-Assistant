@@ -718,9 +718,12 @@ def build_module1_output(file_path, raw_report, tenant_id="default_lender", doc_
     else:
         cov_a = "NOT_RUN"
 
-    if score_b > 0:
+    is_docx = file_fmt == "DOCX" or str(file_path or "").lower().endswith(".docx")
+    if is_docx:
+        cov_b = "NOT_APPLICABLE"
+    elif score_b > 0:
         cov_b = "FAILED"
-    elif file_fmt in ("DIGITAL_PDF", "HYBRID_PDF", "DOCX"):
+    elif file_fmt in ("DIGITAL_PDF", "HYBRID_PDF"):
         cov_b = "PASSED"
     else:
         cov_b = "NOT_APPLICABLE"

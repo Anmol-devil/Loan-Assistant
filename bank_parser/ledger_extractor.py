@@ -216,10 +216,11 @@ def extract_transactions_with_blueprint(scan_data: Dict[str, Any], blueprint: Di
         cols = {}
 
     table_start_y = float(tb.get("table_start_y_points") or 0.0)
-
+    
     bal_col = cols.get("balance") if isinstance(cols.get("balance"), dict) else {}
     deb_col = cols.get("debit") if isinstance(cols.get("debit"), dict) else {}
     cred_col = cols.get("credit") if isinstance(cols.get("credit"), dict) else {}
+    dr_cr_col = cols.get("dr_cr_flag") if isinstance(cols.get("dr_cr_flag"), dict) else {}
 
     pages_list = scan_data.get("pages") or []
     p1_clusters = (pages_list[0].get("numeric_x_clusters") or []) if pages_list and isinstance(pages_list[0], dict) else []
@@ -239,7 +240,7 @@ def extract_transactions_with_blueprint(scan_data: Dict[str, Any], blueprint: Di
     base_cred_cx = float(cred_col["cx_normalized"]) if cred_col.get("cx_normalized") is not None else (
         p1_clusters[-2]["cx_normalized"] if len(p1_clusters) >= 3 else 0.74
     )
-
+    base_dr_cr_cx = float(dr_cr_col["cx_normalized"]) if dr_cr_col.get("cx_normalized") is not None else None
     stated_sum_dict = blueprint.get("stated_summary")
     if not isinstance(stated_sum_dict, dict):
         stated_sum_dict = {}
@@ -504,6 +505,7 @@ def extract_transactions_with_blueprint(scan_data: Dict[str, Any], blueprint: Di
             row_monetary_tokens: List[Tuple[float, float, float, Optional[str], str]] = []
             dr_cr_ind = None
             bal_dr_cr_ind = None
+            row_dr_cr_tokens: List[Tuple[float, str]] = []
 
             for sp in block_spans:
                 txt = (sp.get("text") or "").strip()
@@ -521,10 +523,7 @@ def extract_transactions_with_blueprint(scan_data: Dict[str, Any], blueprint: Di
 
                 if re.match(r"^\(?([CD]r)\.?\)?$", txt, re.I):
                     flg = "DR" if "D" in txt.upper() else "CR"
-                    if sp["cx_norm"] >= 0.70 or abs(sp["cx_norm"] - bal_cx_norm) <= 0.14:
-                        bal_dr_cr_ind = flg
-                    else:
-                        dr_cr_ind = flg
+                    row_dr_cr_tokens.append((float(sp["cx_norm"]), flg))
                     continue
 
                 val, ind = _parse_monetary_token(txt)
@@ -586,6 +585,15 @@ def extract_transactions_with_blueprint(scan_data: Dict[str, Any], blueprint: Di
                 continue
 
             aligned_numeric_hits += 1
+            has_tx_dr_cr_col = base_dr_cr_cx is not None and base_dr_cr_cx < (bal_cx_norm - 0.01)
+            for flg_cx, flg in row_dr_cr_tokens:
+                if flg_cx > b_cx + 0.005:
+                    bal_dr_cr_ind = flg
+                elif has_tx_dr_cr_col or flg_cx < b_cx - 0.015:
+                    dr_cr_ind = flg
+                else:
+                    bal_dr_cr_ind = flg
+
             eff_b_ind = b_ind or bal_dr_cr_ind
             bal_val = -abs(b_v) if (eff_b_ind == "DR" or b_txt.startswith("-")) else b_v
             non_bal_tokens = [

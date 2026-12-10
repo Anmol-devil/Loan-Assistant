@@ -201,32 +201,58 @@ def is_valid_branch_name(cand: Optional[str]) -> bool:
         return False
     if sum(1 for ch in cleaned if ch.isalpha()) < 3:
         return False
+    if re.search(
+        r"(?:\bbank(?:\s+(?:ltd|limited|india))?$|\bbank\s+of\b|"
+        r"\b(?:standard\s+chartered|icici|hdfc|axis\s+bank|kotak\s+mahindra|indusind|"
+        r"state\s+bank|punjab\s+national|canara\s+bank|yes\s+bank|idfc\s+first|bandhan\s+bank)\b)",
+        low,
+    ):
+        return False
     return True
+
+_BRANCH_STOP_RE = re.compile(
+    r"\b(?:Branch\s*(?:ID|Code|Address|Phone|Email|Tel)|IFSC|MICR|A/C\s*(?:No|Number|Type|Status|Open)|"
+    r"Account\s*(?:No|Number|Type|Status|Currency)|Customer\s*ID|Cust\s*ID|CIF|Currency|"
+    r"Statement\s*(?:Date|Period|From)|Transaction\s*(?:Date|Period)|Nominee|CKYC|Scheme|PIN|Page\s+\d+)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_branch_from_remainder(raw_line: str) -> str:
+    """Joins adjacent branch-name spans separated by ' | ' until the next field label/code starts."""
+    kept: List[str] = []
+    for seg in raw_line.split("|"):
+        part = seg.strip()
+        if not part:
+            continue
+        if ":" in part or _BRANCH_STOP_RE.search(part):
+            before = _BRANCH_STOP_RE.split(part, maxsplit=1)[0].split(":")[0].strip(" -|.,")
+            if before and not kept:
+                kept.append(before)
+            break
+        if re.search(r"\b[A-Z]{4}0[A-Z0-9]{6}\b", part.upper()) or re.search(r"\d{5,}", part):
+            break
+        kept.append(part)
+        if len(" ".join(kept)) >= 45:
+            break
+    return re.sub(r"[ \t]+", " ", " ".join(kept)).strip(" :-|.,")
 
 
 def extract_branch_name(pre_table_text: str) -> Optional[str]:
     if not pre_table_text:
         return None
     patterns = (
-        r"\b(?:Branch\s*Name|Home\s*Branch|Account\s*Branch|Base\s*Branch)\b[ \t]*[:\|\-]+[ \t]*([A-Za-z][A-Za-z0-9 \t,\.\-&/]{2,50})",
-        r"\b(?:Branch\s*Name|Home\s*Branch|Account\s*Branch|Base\s*Branch)\b[ \t]+([A-Za-z][A-Za-z0-9 \t,\.\-&/]{2,50})",
-        r"\bBranch\b[ \t]*[:\|\-]+[ \t]*([A-Za-z][A-Za-z0-9 \t,\.\-&/]{2,50})",
+        r"\b(?:Branch\s*Name|Home\s*Branch|Account\s*Branch|A/C\s*Branch|Base\s*Branch|Br\.?\s*Name)\b[ \t]*[:\-]?[ \t]*\|?[ \t]*([^\n]{2,110})",
+        r"\bBranch\b[ \t]*[:\-]+[ \t]*\|?[ \t]*([^\n]{2,110})",
     )
     for pat in patterns:
         for m_br in re.finditer(pat, pre_table_text, re.IGNORECASE):
-            raw_val = m_br.group(1).splitlines()[0].split("|")[0]
-            raw_val = re.split(
-                r"\b(?:Branch\s*ID|Branch\s*Code|IFSC|MICR|Account\s*No|Customer\s*ID|Cust\s*ID|Currency)\b",
-                raw_val,
-                maxsplit=1,
-                flags=re.IGNORECASE,
-            )[0]
-            cand_br = re.sub(r"[ \t]+", " ", raw_val).strip(" :-|.,")
+            cand_br = _extract_branch_from_remainder(m_br.group(1))
             if is_valid_branch_name(cand_br):
                 return cand_br.upper()
 
     m_above = re.search(
-        r"(?:^|\n)[ \t]*([A-Za-z][A-Za-z0-9 \t,\.\-&/]{2,40})[ \t]*\n[ \t]*Account\s*Branch\b",
+        r"(?:^|\n)[ \t]*([A-Za-z][A-Za-z0-9 \t,\.\-&/]{2,45})[ \t]*\n[ \t]*(?:Account|A/C)\s*Branch\b",
         pre_table_text,
         re.IGNORECASE,
     )

@@ -94,7 +94,6 @@ def process_loan_document(
     cleanup_path = stage0["cleanup_path"]
 
     try:
-        # 2. Stage 0B: Content Gate (blocks articles/essays mentioning PAN/Aadhaar)
         gate = adapter.check_content_gate(clean_path)
         if gate["is_blocked"]:
             adapter.log_outcome(
@@ -120,24 +119,30 @@ def process_loan_document(
 
         # 3. Stage 0C: SHA-256 Result Cache (skipped if family_d_report is supplied)
         cache_key = _make_cache_key(stage0["sha256"], tenant_id, use_llm, mode="module1") if stage0["sha256"] else ""
-        if use_cache and cache_key and family_d_report is None:
+        if use_cache:
             cached = _load_cached(cache_key)
-            if cached:
-                cached = dict(cached)
-                cached["cache_hit"] = True
-                cached["stage0_security"] = {
+            if cached is not None:
+                live_stage0 = {
                     k: v for k, v in stage0.items() if k not in ("working_path", "cleanup_path")
                 }
-                cached["stage0_content_gate"] = gate
+                prev_stage0 = cached.get("stage0_security") or {}
+                if not live_stage0.get("provenance_warnings") and prev_stage0.get("provenance_warnings"):
+                    live_stage0["provenance_warnings"] = prev_stage0["provenance_warnings"]
+                if not live_stage0.get("provenance") and prev_stage0.get("provenance"):
+                    live_stage0["provenance"] = prev_stage0["provenance"]
+
+                cached["stage0_security"] = live_stage0
+                cached["cache_hit"] = True
+                cached["filename"] = eff_name
                 adapter.log_outcome(
                     stage0["attempt_id"],
                     "module1_cache_hit",
-                    {"triage_band": cached.get("triage_band"), "risk_score": cached.get("overall_document_risk_score")},
+                    {"cache_key": cache_key, "triage_band": cached.get("triage_band")},
                     sha256=stage0["sha256"],
                     filename=eff_name,
                     source=source,
                     user=user,
-                    verdict=cached.get("triage_band", ""),
+                    verdict=str(cached.get("triage_band") or "clean").lower(),
                     decision="allow",
                 )
                 return cached
@@ -161,6 +166,45 @@ def process_loan_document(
             tenant_id=tenant_id,
             family_d_report=family_d_report,
         )
+        id_card = module1_payload.get("identity_card") or {}
+        fin_rec = module1_payload.get("extracted_financials") or {}
+        doc_code = fin_rec.get("document_type") or id_card.get("doc_code", "")
+
+        if doc_code == "BANK_STATEMENT":
+            unknown_bank = str(id_card.get("issuing_bank") or "UNKNOWN").strip().upper() in ("", "UNKNOWN", "N/A", "NONE")
+            unknown_holder = str(id_card.get("holder_name") or "Unknown Holder").strip().lower() in ("", "unknown", "unknown holder", "n/a")
+            no_identifiers = not id_card.get("account_number") and not id_card.get("ifsc_code")
+            tx_count = len(fin_rec.get("transactions") or [])
+            missing_headers = any("transaction table headers" in str(i).lower() for i in (fin_rec.get("issues") or []))
+
+            if unknown_bank and unknown_holder and no_identifiers and (missing_headers or tx_count <= 3):
+                adapter.log_outcome(
+                    stage0["attempt_id"],
+                    "module1_rejected_non_bank",
+                    {"tx_count": tx_count, "missing_headers": missing_headers},
+                    sha256=stage0["sha256"],
+                    filename=eff_name,
+                    source=source,
+                    user=user,
+                    verdict="rejected_prose",
+                    decision="block",
+                )
+                return {
+                    "status": "REJECTED_NON_DOCUMENT",
+                    "is_blocked": True,
+                    "is_password_protected": False,
+                    "filename": eff_name,
+                    "message": (
+                        "Document could not be verified as a valid Bank Statement "
+                        "(no issuing bank, account number, IFSC, or transaction ledger headers found)."
+                    ),
+                    "stage0_security": {k: v for k, v in stage0.items() if k not in ("working_path", "cleanup_path")},
+                    "stage0_content_gate": {
+                        **gate,
+                        "decision": "block",
+                        "method": "bank_statement_sanity_guard",
+                    },
+                }
 
         # Attach advisory doc-type provenance notes WITHOUT mutating Family B risk scores on clean files
         doc_code = (module1_payload.get("identity_card") or {}).get("doc_code", "")

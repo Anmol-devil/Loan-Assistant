@@ -177,14 +177,37 @@ def _strictly_truncate_pre_table_lines(raw_pre_hdr: str) -> List[str]:
             continue
         cells = [c.strip() for c in clean_ln.split("|") if c.strip()]
         low_ln = clean_ln.lower()
+        if re.search(r"\b\d{1,2}[-/\s](?:\d{1,2}|[A-Za-z]{3})[-/\s]\d{2,4}\b", ln) and re.search(r"\b\d[\d,]*\.\d{2}\b", ln):
+            break
 
+        is_meta_filter_line = (
+            any(k in low_ln for k in ("branch code", "ifsc", "cust id", "statement period", "transaction period", "from:"))
+            or bool(re.search(r"\b\d{2}/\d{2}/\d{4}\b", clean_ln))
+        )
         if any(
             h_tok in low_ln
-            for h_tok in (
-                "tran date", "transaction date", "withdrawal(dr)", "deposit(cr)", "balance(inr)",
-                "chq./ref.no.", "cheque no", "closing balance", "running balance"
+            for h_tok in ("withdrawal(dr)", "deposit(cr)", "balance(inr)", "chq./ref.no.", "running balance")
+        ):
+            break
+        if (
+            not is_meta_filter_line
+            and any(h_tok in low_ln for h_tok in ("tran date", "transaction date", "cheque no", "closing balance"))
+            and "opening balance" not in low_ln
+            and "closing balance includes" not in low_ln
+        ):
+            break
+        
+        if any(
+            m in low_ln
+            for m in (
+                "balance brought forward",
+                "brought forward",
+                "b/f balance",
+                "opening balance",
             )
-        ) and "opening balance" not in low_ln and "closing balance includes" not in low_ln:
+        ):
+            break
+        if re.match(r"^(?:NEFT|RTGS|IMPS|UPI|ACH|CHQ|CLG)[\|/:\-\s]", clean_ln, re.I):
             break
 
         kw_hits = len(set(m.group(0).lower().rstrip("s") for m in HEADER_LINE_CHECK_RE.finditer(low_ln)))
@@ -231,23 +254,41 @@ def _deterministic_blueprint_discovery(
     if m_cid:
         customer_id = m_cid.group(1).strip()
 
-    for m_ifsc in re.finditer(r"IFSC(?:\s*Code)?[\s:\|\-]*([A-Z]{4})[0O]([A-Z0-9]{6})\b", header_blob, re.I):
-        pref = m_ifsc.group(1).upper()
-        if pref in UNIVERSAL_IFSC_MAP:
-            ifsc_code = f"{pref}0{m_ifsc.group(2).upper()}"
-            issuing_bank = UNIVERSAL_IFSC_MAP[pref]
+    ifsc_code = None
+    # Pass 1: Explicit labeled IFSC in pre-table header (allows ' | ' span separator)
+    for ln in pre_lines:
+        if re.search(r"\b(?:NEFT|RTGS|IMPS|UPI|ACH)\b", ln, re.I):
+            continue
+        m_lbl = re.search(
+            r"(?:IFSC(?:\s*Code)?|RTGS\s*/?\s*NEFT\s*IFSC)[\s:\|\-]+([A-Z]{4})[0O]([A-Z0-9]{6})\b",
+            ln.upper(),
+        )
+        if m_lbl:
+            ifsc_code = f"{m_lbl.group(1)}0{m_lbl.group(2)}"
             break
 
-    if not issuing_bank:
-        for m_ifsc in re.finditer(r"(?<![A-Z0-9\-/])\b([A-Z]{4})[0O]([A-Z0-9]{6})\b", strict_pre_hdr.upper()):
-            prefix_ctx = strict_pre_hdr[max(0, m_ifsc.start() - 18) : m_ifsc.start()].upper()
+    # Pass 2: Unlabeled IFSC fallback (handles stacked label/value blocks like ICICI,
+    # while blocking tight counterparty pipes like '31660500000012|BARB0WADNAG')
+    if not ifsc_code:
+        for m_ifsc in re.finditer(r"(?<![A-Z0-9\-/\|])\b([A-Z]{4})[0O]([A-Z0-9]{6})\b", strict_pre_hdr.upper()):
+            prefix_ctx = strict_pre_hdr[max(0, m_ifsc.start() - 120) : m_ifsc.start()].upper()
             if any(tx_kw in prefix_ctx for tx_kw in ("NEFT", "RTGS", "IMPS", "UPI", "CR-", "DR-")):
                 continue
-            pref = m_ifsc.group(1)
-            if pref in UNIVERSAL_IFSC_MAP:
-                ifsc_code = f"{pref}0{m_ifsc.group(2)}"
-                issuing_bank = UNIVERSAL_IFSC_MAP[pref]
-                break
+            # Reject tight counterparty account|IFSC tokens (no space around '|')
+            tight_before = strict_pre_hdr[max(0, m_ifsc.start() - 3) : m_ifsc.start()]
+            if "|" in tight_before and not tight_before.endswith(" "):
+                continue
+            ifsc_code = f"{m_ifsc.group(1)}0{m_ifsc.group(2)}"
+            break
+
+    blob_low = header_blob.lower()
+    if "standard chartered" in blob_low or "standardchartered" in blob_low or "sc.com/in" in blob_low:
+        issuing_bank = "Standard Chartered Bank"
+        if ifsc_code and not ifsc_code.startswith("SCBL"):
+            ifsc_code = None
+
+    if not issuing_bank and ifsc_code and ifsc_code[:4] in UNIVERSAL_IFSC_MAP:
+        issuing_bank = UNIVERSAL_IFSC_MAP[ifsc_code[:4]]
 
     if not issuing_bank:
         header_flat = re.sub(r"\s+", " ", header_blob)

@@ -1,5 +1,5 @@
 from __future__ import annotations
-
+import re 
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -13,6 +13,23 @@ from docparser.security.audit import AuditLog
 from docparser.security.intake import SecureIntake, TooLarge
 from docparser.security.provenance import assess_for_doc_type
 
+_NON_FINANCIAL_REPORT_MARKERS = (
+    "table of contents",
+    "executive summary",
+    "problem statement",
+    "system architecture",
+    "technical proposal",
+    "implementation roadmap",
+    "functional requirements",
+    "non-functional requirements",
+    "literature review",
+    "methodology",
+    "abstract",
+    "acknowledgement",
+    "bibliography",
+    "references",
+)
+
 _DOC_CODE_TO_DOCPARSER_TYPE = {
     "BANK_STATEMENT": "bank_statement",
     "SALARY_SLIP": "salary_slip",
@@ -20,7 +37,6 @@ _DOC_CODE_TO_DOCPARSER_TYPE = {
     "AADHAAR_CARD": "aadhaar",
     "VOTER_ID": "voter_id",
 }
-
 
 def _env_bool(name: str, default: bool = False) -> bool:
     raw = os.getenv(name)
@@ -143,7 +159,6 @@ class DocparserStage0Adapter:
         admitted = report.admitted_path or ""
         working_path = admitted if (admitted and os.path.exists(admitted)) else file_path
 
-        # Mark promoted/decrypted copies inside output_root for immediate post-run deletion
         cleanup_path = None
         if admitted and os.path.exists(admitted):
             try:
@@ -184,20 +199,33 @@ class DocparserStage0Adapter:
         }
 
     @staticmethod
-    def _extract_quick_native_text(file_path: str, max_pages: int = 2) -> str:
+    def _extract_quick_native_text(file_path: str, max_pages: int = 8) -> str:
+        """Samples body pages (skipping cover/TOC-only bias) so multi-page reports are scored accurately."""
         ext = Path(file_path).suffix.lower()
         try:
             if ext == ".pdf":
                 parts: List[str] = []
                 with pymupdf.open(file_path) as doc:
-                    for i in range(min(len(doc), max_pages)):
-                        txt = (doc[i].get_text("text") or "").strip()
+                    n_pages = len(doc)
+                    # Sample first 6 pages + 2 mid-document pages for long PDFs
+                    page_indices = list(range(min(n_pages, 6)))
+                    if n_pages > 8:
+                        page_indices.extend([n_pages // 3, (2 * n_pages) // 3])
+                    seen = set()
+                    for idx in page_indices:
+                        if idx in seen or idx >= n_pages:
+                            continue
+                        seen.add(idx)
+                        txt = (doc[idx].get_text("text") or "").strip()
                         if txt:
                             parts.append(txt)
-                return "\n".join(parts)
+                        if sum(len(p) for p in parts) >= 18000:
+                            break
+                return "\n\n".join(parts)
+
             if ext == ".docx":
                 d = docx.Document(file_path)
-                parts = [p.text.strip() for p in d.paragraphs if p.text.strip()]
+                parts = [p.text.strip() for p in d.paragraphs[:120] if p.text.strip()]
                 for tbl in d.tables[:2]:
                     for row in tbl.rows[:15]:
                         parts.append(" | ".join(c.text.strip() for c in row.cells if c.text.strip()))
@@ -212,7 +240,7 @@ class DocparserStage0Adapter:
         sample_text: Optional[str] = None,
         known_type_conf: float = 0.0,
     ) -> Dict[str, Any]:
-        """Rejects essays/articles before heavy parsing while leaving scanned images untouched."""
+        """Rejects essays, articles, and proposals before heavy parsing while leaving scanned images untouched."""
         ext = Path(file_path).suffix.lower()
         if ext in {".png", ".jpg", ".jpeg", ".bmp", ".tiff", ".tif", ".webp"} and not sample_text:
             return {
@@ -243,14 +271,37 @@ class DocparserStage0Adapter:
         verdict = self._content_gate.check(text, known_type_conf=known_type_conf)
         dec_low = (verdict.decision or "").lower()
         is_blocked = dec_low in {"block", "blocked", "reject", "rejected"}
+        reasons = list(verdict.reasons or [])
+        method = verdict.method
+        category = verdict.category
+
+        if not is_blocked:
+            low = text.lower()
+            matched_markers = [m for m in _NON_FINANCIAL_REPORT_MARKERS if m in low]
+            has_real_bank_anchor = bool(
+                re.search(r"\b[A-Z]{4}0[A-Z0-9]{6}\b", text)  # real IFSC code
+                or re.search(r"\b(?:a/c|account)\s*(?:no|number|#)\.?\s*[:\-]?\s*[X\*\d]{8,18}\b", text, re.I)
+                or re.search(r"\b\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b", text)  # real GSTIN
+                or re.search(r"\bUDYAM-[A-Z]{2}-\d{2}-\d{7}\b", text)  # real Udyam
+            )
+            if len(matched_markers) >= 2 and float(verdict.prose_score) >= 0.45 and not has_real_bank_anchor:
+                is_blocked = True
+                dec_low = "block"
+                method = "prose_report_guard"
+                category = "technical_report_or_proposal"
+                reasons.append(
+                    f"Document appears to be a proposal/report ({', '.join(matched_markers[:3])}) "
+                    f"with high prose score ({verdict.prose_score:.2f}) and no valid bank/KYC identifiers."
+                )
+
         return {
             "is_blocked": is_blocked,
-            "decision": verdict.decision,
-            "method": verdict.method,
-            "category": verdict.category,
+            "decision": "block" if is_blocked else verdict.decision,
+            "method": method,
+            "category": category,
             "document_score": round(float(verdict.document_score), 3),
             "prose_score": round(float(verdict.prose_score), 3),
-            "reasons": list(verdict.reasons or []),
+            "reasons": reasons,
             "warning": verdict.warning or "",
         }
 

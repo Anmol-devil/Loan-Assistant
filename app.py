@@ -1444,9 +1444,9 @@ if inspection_mode == "Single Document Audit":
                         time_str = f"{llm_sec:.2f} seconds ({mins}m {rem_s:.1f}s / {llm_min:.2f} min)"
                     else:
                         time_str = f"{llm_sec:.2f} seconds ({llm_min:.2f} min)"
-                    st.caption(f"⏱️ **Z.ai LLM Processing Time:** {time_str}")
+                    st.caption(f"⏱️ **LLM Processing Time:** {time_str}")
                 else:
-                    st.caption("⏱️ **Z.ai LLM Processing Time:** Not available")
+                    st.caption("⏱️ **LLM Processing Time:** Not available")
 
                 emp_str = f"{emp_c:.2f} ({int(emp_c * 100)}%)" if isinstance(emp_c, (int, float)) else "N/A"
                 llm_str = f"{llm_c:.2f}" if isinstance(llm_c, (int, float)) else "Offline/Fallback"
@@ -1722,8 +1722,15 @@ if inspection_mode == "Single Document Audit":
                     fam_b_stat = det_cov.get("family_b_pdf_structure", "NOT_RUN")
                     fam_c_stat = det_cov.get("family_c_image_forensics", "NOT_APPLICABLE")
 
+                    is_docx = str(m1_out.get("file_format") or "").upper() == "DOCX" or suffix == ".docx"
                     if forensic_flags:
                         fl_html = "".join(f"<div style='color:#b91c1c; font-size:12.5px; margin-bottom:6px;'>🚨 {html.escape(f)}</div>" for f in forensic_flags)
+                    elif is_docx:
+                        fl_html = (
+                            "<div style='font-size:12.5px; color:#b45309; margin-bottom:8px;'>"
+                            "⚠️ <b>Editable Word Document (.docx):</b> PDF object forensics (Family B) and raster ELA (Family C) do not apply to Word files. "
+                            "Request the original bank-issued PDF for full structural verification.</div>"
+                        )
                     else:
                         fl_html = (
                             f"<div style='font-size:12.5px; color:#0f172a; margin-bottom:8px;'>"
